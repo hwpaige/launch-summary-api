@@ -6,8 +6,10 @@ target so token registration and the end-push loop start with the dyno.
 
 import app as app_module
 import live_activity_push
+import raw_weather
 
 live_activity_push.install(app_module.app)
+raw_weather.install(app_module.app)
 if getattr(app_module, "_background_enabled", False):
     live_activity_push.start_worker()
 
