@@ -142,6 +142,19 @@ class AppRegressionTests(unittest.TestCase):
         self.assertEqual(weather["forecast"]["daily"]["temperature_2m_max"][0], 31.0)
         self.assertTrue(is_utc_iso8601(weather["timestamp"]))
 
+    def test_fetch_forecast_asks_for_gust_cloud_and_rain_hourly(self):
+        fake_response = Mock()
+        fake_response.json.return_value = {"hourly": {}}
+        with patch.object(app.requests, "get", return_value=fake_response) as get_mock:
+            app.fetch_forecast(lat=34.7, lon=-120.6)
+
+        url = get_mock.call_args[0][0]
+        hourly = url.split("&hourly=")[1].split("&")[0].split(",")
+        for field in ("temperature_2m", "windspeed_10m", "winddirection_10m",
+                      "windgusts_10m", "cloudcover",
+                      "precipitation_probability", "precipitation"):
+            self.assertIn(field, hourly)
+
     def test_refresh_cache_uses_utc_timestamp(self):
         with patch.object(app, "refresh_narratives_internal", return_value=["a narrative"]):
             response = app.refresh_cache()
