@@ -4041,7 +4041,7 @@ def fetch_forecast(location: str = None, lat: float = None, lon: float = None):
         coords = LOCATION_COORDS.get(location) or LOCATION_COORDS['Starbase']
         lat, lon = coords['lat'], coords['lon']
 
-    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&daily=temperature_2m_max,temperature_2m_min,weathercode&hourly=temperature_2m,windspeed_10m,winddirection_10m&current_weather=true&timezone=auto"
+    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&daily=temperature_2m_max,temperature_2m_min,weathercode&hourly=temperature_2m,windspeed_10m,winddirection_10m,windgusts_10m,cloudcover,precipitation_probability,precipitation&current_weather=true&timezone=auto"
 
     try:
         response = requests.get(url, timeout=10)
