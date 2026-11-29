@@ -20,7 +20,7 @@ import zlib
 import base64
 import hashlib
 import pytz
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed, wait as wait_for_futures
 from dotenv import load_dotenv
 
 load_dotenv()  # Load environment variables from .env if present
@@ -2701,6 +2701,19 @@ def reset_app_metrics():
     return {"status": "Success", "message": "All metrics and history have been reset."}
 
 
+# Snapshots are throttled to one per 55 s per process. Twice that rate plus a little
+# is read so a second process recording snapshots cannot cut a range short; the time
+# filter below drops whatever is older than the range.
+_METRICS_RANGE_HOURS = {"1h": 1, "24h": 24, "7d": 7 * 24}
+
+
+def _metrics_history_read_limit(range_type) -> int:
+    hours = _METRICS_RANGE_HOURS.get(range_type)
+    if hours is None:
+        return HISTORY_LIMIT
+    return min(HISTORY_LIMIT, hours * 132 + 20)
+
+
 def get_metrics(include_history=True, range_type="1h"):
     """Retrieve metrics from Redis or memory."""
     current = {
@@ -2727,7 +2740,9 @@ def get_metrics(include_history=True, range_type="1h"):
     history = []
     if r:
         try:
-            history_data = r.lrange(METRICS_HISTORY_KEY, 0, -1)
+            # Newest first. Read only as far back as the range asks for: the whole
+            # 30 day list is several megabytes and was pulled on every call.
+            history_data = r.lrange(METRICS_HISTORY_KEY, 0, _metrics_history_read_limit(range_type) - 1)
             history = [json.loads(s) for s in history_data]
             history.reverse()  # Oldest first for charting
         except Exception as e:
@@ -4353,16 +4368,44 @@ def _finalize_weather(data):
     return normalized
 
 
+# Sites are fetched side by side, and each site's observation and forecast are too.
+# Two pools, so a site task waiting on its forecast can never hold the worker that
+# forecast needs.
+_weather_site_executor = ThreadPoolExecutor(
+    max_workers=max(1, len(WEATHER_LOCATIONS)), thread_name_prefix="weather-site"
+)
+_weather_call_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="weather-call")
+
+
+def _observation_and_forecast(weather_kwargs, forecast_kwargs):
+    """`fetch_weather` and `fetch_forecast` at the same time: (observation, forecast)."""
+    forecast_future = _weather_call_executor.submit(fetch_forecast, **forecast_kwargs)
+    try:
+        data = fetch_weather(**weather_kwargs)
+    finally:
+        wait_for_futures([forecast_future])
+    return data, forecast_future.result()
+
+
+def _fetch_site_weather(loc):
+    data, forecast = _observation_and_forecast({"location": loc}, {"location": loc})
+    data['forecast'] = forecast
+    return data
+
+
 def _fetch_all_weather():
     """Hit METAR / Open-Meteo for every dashboard site and write per-location cache."""
     print("Refreshing weather cache...")
     weather_results = {}
     timestamps = []
 
-    for loc in WEATHER_LOCATIONS:
-        data = fetch_weather(loc)
-        forecast = fetch_forecast(loc)
-        data['forecast'] = forecast
+    # One site at a time took the sum of every upstream wait (about 11 s for five
+    # sites); together they take about as long as the slowest site.
+    futures = [(loc, _weather_site_executor.submit(_fetch_site_weather, loc)) for loc in WEATHER_LOCATIONS]
+    # Let every site finish before a failure is raised, so none is left running.
+    wait_for_futures([future for _loc, future in futures])
+    for loc, future in futures:
+        data = future.result()
         last_updated = _utc_isoformat()
         data['last_updated'] = last_updated
         data = _finalize_weather(data)
@@ -4917,15 +4960,52 @@ def _prebuilt_json_response(name, version, build, request: Request):
                     allow_nan=False,
                     separators=(",", ":"),
                 ).encode("utf-8")
-                entry = (version, body, gzip.compress(body, compresslevel=6))
+                entry = (version, body, gzip.compress(body, compresslevel=6), _weak_etag(body))
                 _prebuilt_json[name] = entry
-    headers = {}
+    etag = entry[3]
+    if _etag_matches(request, etag):
+        return _not_modified_response(etag)
+    headers = {"ETag": etag}
     content = entry[1]
     if _client_accepts_gzip(request):
         # The gzip middleware leaves an already encoded response alone, Vary included.
-        headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
+        headers.update({"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
         content = entry[2]
     return Response(content=content, media_type="application/json", headers=headers)
+
+
+def _weak_etag(*parts) -> str:
+    """A weak validator: the gzip and plain bodies of one document share it."""
+    digest = hashlib.sha1()
+    for part in parts:
+        digest.update(part if isinstance(part, bytes) else str(part).encode("utf-8"))
+        digest.update(b"\0")
+    return f'W/"{digest.hexdigest()[:20]}"'
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    """True when the client's If-None-Match names this document (weak comparison)."""
+    if request is None or not etag:
+        return False
+    sent = request.headers.get("if-none-match")
+    if not sent:
+        return False
+    if sent.strip() == "*":
+        return True
+    wanted = etag[2:] if etag.startswith("W/") else etag
+    for candidate in sent.split(","):
+        candidate = candidate.strip()
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == wanted:
+            return True
+    return False
+
+
+def _not_modified_response(etag: str, extra_headers=None) -> Response:
+    headers = {"ETag": etag, "Vary": "Accept-Encoding"}
+    headers.update(extra_headers or {})
+    return Response(status_code=304, headers=headers)
 
 
 def _client_accepts_gzip(request: Request) -> bool:
@@ -4936,6 +5016,11 @@ def _client_accepts_gzip(request: Request) -> bool:
 
 
 def _encoded_satellite_response(doc: dict, request: Request, *, stale: bool, cache_state: str):
+    # The catalog's bytes change only with `fetched_at` and the stale flag, so those
+    # two name the document: a client holding it is spared the ~650 KB Starlink body.
+    etag = _weak_etag("satellites", doc.get("fetched_at"), doc.get("count"), bool(stale))
+    if doc.get("fetched_at") and _etag_matches(request, etag):
+        return _not_modified_response(etag, {"X-Satellite-Cache": cache_state})
     use_gzip = _client_accepts_gzip(request)
     content = doc["gzip_stale" if stale else "gzip_fresh"] if use_gzip else doc[
         "json_stale" if stale else "json_fresh"
@@ -4944,6 +5029,8 @@ def _encoded_satellite_response(doc: dict, request: Request, *, stale: bool, cac
         "Vary": "Accept-Encoding",
         "X-Satellite-Cache": cache_state,
     }
+    if doc.get("fetched_at"):
+        headers["ETag"] = etag
     if use_gzip:
         headers["Content-Encoding"] = "gzip"
     return Response(content=content, media_type="application/json", headers=headers)
@@ -5408,8 +5495,25 @@ def get_launch_raw(
     return details if details else {"error": "Launch not found"}
 
 
+def _canonical_weather_location(location: str):
+    """The site key for a name in any letter case, or None for a name that is no site."""
+    if location in DASHBOARD_LOCATIONS:
+        return location
+    folded = (location or "").strip().casefold()
+    for name in WEATHER_LOCATIONS:
+        if name.casefold() == folded:
+            return name
+    return None
+
+
 def _get_weather_cached(location: str, force: bool = False):
     """Internal helper to fetch weather with v2 caching metadata."""
+    known = _canonical_weather_location(location)
+    if known is None:
+        # A name that is no site can never be filled in, so it must not start a
+        # refresh of every site (an 11 s request before this check).
+        return {"error": f"Weather unavailable for {location}"}, False
+    location = known
     if not force:
         data = _read_weather_loc(location)
         if data:
@@ -5477,8 +5581,9 @@ def _remember_user_weather(key, data):
 
 
 def _fetch_user_weather(lat, lon, station_id):
-    weather_data = fetch_weather(station_id=station_id, lat=lat, lon=lon)
-    forecast = fetch_forecast(lat=lat, lon=lon)
+    weather_data, forecast = _observation_and_forecast(
+        {"station_id": station_id, "lat": lat, "lon": lon}, {"lat": lat, "lon": lon}
+    )
     weather_data['forecast'] = forecast
     weather_data['last_updated'] = _utc_isoformat()
     return _finalize_weather(weather_data)
