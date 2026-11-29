@@ -83,7 +83,7 @@ class PrebuiltLaunchListTests(unittest.TestCase):
             plain = self.client.get("/launches_slim", headers={"Accept-Encoding": "identity"})
         self.assertNotIn("content-encoding", plain.headers)
         expected = json.loads(plain.content)
-        _version, body, zipped = app._prebuilt_json["launches_slim"]
+        _version, body, zipped, _etag = app._prebuilt_json["launches_slim"]
         self.assertEqual(body, plain.content)
         self.assertEqual(json.loads(gzip.decompress(zipped)), expected)
         with a, b, c:
