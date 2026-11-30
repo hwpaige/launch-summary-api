@@ -9,12 +9,15 @@ keep it as one byte per grid point, and hand out a cropped or repacked 8-bit PNG
 
 The payload is still numbers, not a picture: each grey level is a physical value
 (the ``X-Wx-Encoding`` header says how to read it), so the app keeps doing its own
-colouring. Nothing here is written to Redis; the grids live in process memory and
-are rebuilt on demand, so an idle dyno fetches nothing from NOAA.
+colouring. Frames are fetched on demand, so an idle dyno fetches nothing from NOAA.
+A frame's values stay in the memory of the process that downloaded it; the encoded
+pieces are shared through Redis, so most processes never download a frame at all.
 """
 
+import base64
 import gzip
 import io
+import json
 import math
 import re
 import struct
@@ -41,6 +44,9 @@ RTMA_CHECK_SEC = 120
 RADAR_MAX_AGE_SEC = 20 * 60
 HRRR_MAX_AGE_SEC = 4 * 3600
 RTMA_MAX_AGE_SEC = 90 * 60
+# How long an encoded piece stays in Redis: a little past the life of its frame.
+RADAR_PIECE_TTL = 4 * 60
+FIELD_PIECE_TTL = 20 * 60
 FETCH_TIMEOUT = (5, 30)
 
 RADAR_ENCODING = "u8; 0=no coverage; 1=no echo (below 0 dBZ); dBZ=(v-2)/2"
@@ -329,7 +335,7 @@ def fetch_radar(previous: dict = None) -> dict:
     if previous and previous.get("key") == key:
         return previous
     decoded = decode_radar(gzip.decompress(_get(f"{MRMS_BUCKET}/{key}")))
-    decoded.update({"key": key, "valid": radar_key_time(key)})
+    decoded.update({"key": key, "valid": radar_key_time(key), "version": key.rsplit("_", 1)[-1].split(".")[0]})
     return decoded
 
 
@@ -419,82 +425,199 @@ def rtma_fetcher(wanted, scale: float):
 # ------------------------------------------------------------------- caching
 
 
-class _Layer:
-    """One dataset held in memory, refreshed on demand and never by a timer.
+# Set by install(): the API's Redis client and its "is there room" check. Both are
+# optional; without them each process keeps to its own memory.
+_redis = None
+_redis_has_room = None
+REDIS_PREFIX = "rawwx_v1"
+# Only one process at a time asks NOAA about a layer; the lock frees itself.
+REDIS_LOCK_SEC = 45
+# A piece larger than this stays out of Redis.
+REDIS_PIECE_MAX_BYTES = 600_000
+FIRST_LOAD_WAIT_SEC = 8
 
-    A request that finds the grid due for a check starts one background refresh and
-    is answered from the grid already held, so only the first request after a start
-    waits on NOAA.
+
+def _redis_get(key):
+    if _redis is None:
+        return None
+    try:
+        return _redis.get(key)
+    except Exception:
+        return None
+
+
+def _redis_set(key, value, ttl, only_if_absent=False) -> bool:
+    if _redis is None:
+        return False
+    try:
+        return bool(_redis.set(key, value, ex=int(ttl), nx=only_if_absent))
+    except Exception:
+        return False
+
+
+def _take_lock(key) -> bool:
+    """True when this process should do the check: it got the lock, or Redis can't say."""
+    if _redis is None:
+        return True
+    try:
+        return bool(_redis.set(key, "1", ex=REDIS_LOCK_SEC, nx=True))
+    except Exception:
+        return True
+
+
+def _meta_of(data: dict) -> dict:
+    return {k: data[k] for k in ("key", "version", "valid", "grid")}
+
+
+class _Layer:
+    """One dataset: what the newest frame is, its values, and the pieces cut from it.
+
+    Nothing runs on a timer. A request that finds the layer due for a check starts
+    one, and is answered from what is already held.
+
+    With Redis, processes share two things: the description of the newest frame,
+    and the encoded pieces. So one process asks NOAA per check, and a process can
+    serve a piece another one cut without downloading the frame itself. A process
+    downloads a frame only when asked for a piece nobody has cut yet.
     """
 
-    def __init__(self, name, fetch, check_sec, max_age_sec):
+    def __init__(self, name, fetch, check_sec, max_age_sec, piece_ttl):
         self.name = name
         self.fetch = fetch
         self.check_sec = check_sec
         self.max_age_sec = max_age_sec
+        self.piece_ttl = piece_ttl
         self.lock = threading.Lock()
         self.refresh_lock = threading.Lock()
-        self.data = None
-        self.checked_at = 0.0
-        self.png_cache = {}
+        self.reset()
 
     def reset(self):
         with self.lock:
-            self.data = None
-            self.checked_at = 0.0
+            self.data = None  # the frame this process holds, values included
+            self.known = None  # the newest frame's description, from here or Redis
+            self.checked_at = 0.0  # time.time() of the check that produced `known`
             self.png_cache = {}
 
-    def _refresh(self):
-        if not self.refresh_lock.acquire(blocking=False):
+    # ---- the newest frame's description
+
+    def _meta_key(self):
+        return f"{REDIS_PREFIX}_meta_{self.name}"
+
+    def _read_shared(self):
+        raw = _redis_get(self._meta_key())
+        if not raw:
             return
         try:
-            fresh = self.fetch(self.data)
+            doc = json.loads(raw)
+            meta = {
+                "key": doc["key"],
+                "version": doc["version"],
+                "valid": datetime.strptime(doc["valid"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc),
+                "grid": doc["grid"],
+            }
+            checked = float(doc["checked"])
+        except Exception:
+            return
+        with self.lock:
+            if checked > self.checked_at:
+                self.known, self.checked_at = meta, checked
+
+    def _write_shared(self, meta, checked):
+        doc = {"key": meta["key"], "version": meta["version"], "valid": _iso(meta["valid"]), "grid": meta["grid"], "checked": checked}
+        _redis_set(self._meta_key(), json.dumps(doc), self.max_age_sec)
+
+    def _refresh(self) -> bool:
+        """Ask NOAA for the newest frame and hold it. False when that failed."""
+        with self.refresh_lock:
+            try:
+                fresh = self.fetch(self.data)
+            except Exception as e:
+                print(f"raw weather: {self.name} refresh failed: {e}")
+                with self.lock:
+                    # A short pause before this process asks again.
+                    self.checked_at = max(self.checked_at, time.time() - self.check_sec + min(self.check_sec, 15))
+                return False
+            now = time.time()
             with self.lock:
-                if self.data is None or fresh.get("key") != self.data.get("key"):
+                if self.data is None or fresh["version"] != self.data["version"]:
                     self.png_cache = {}
                 self.data = fresh
-                self.checked_at = time.monotonic()
-        except Exception as e:
-            print(f"raw weather: {self.name} refresh failed: {e}")
-            with self.lock:
-                # Wait out a short pause before asking NOAA again.
-                self.checked_at = time.monotonic() - self.check_sec + min(self.check_sec, 15)
-        finally:
-            self.refresh_lock.release()
+                self.known, self.checked_at = _meta_of(fresh), now
+            self._write_shared(_meta_of(fresh), now)
+            return True
 
-    def current(self):
-        with self.lock:
-            data = self.data
-            due = time.monotonic() - self.checked_at >= self.check_sec
-        if data is None:
-            with self.refresh_lock:
-                pass  # let a refresh already under way finish first
-            if self.data is None:
+    def _due(self) -> bool:
+        return time.time() - self.checked_at >= self.check_sec
+
+    def meta(self) -> dict:
+        if self._due():
+            self._read_shared()
+        if self._due():
+            lock_key = f"{REDIS_PREFIX}_lock_{self.name}"
+            mine = _take_lock(lock_key)
+            if mine and self.known is not None:
+                if not self.refresh_lock.locked():
+                    threading.Thread(target=self._refresh, daemon=True, name=f"rawwx-{self.name}").start()
+            elif mine:
                 self._refresh()
-        elif due:
-            threading.Thread(target=self._refresh, daemon=True, name=f"rawwx-{self.name}").start()
-        data = self.data
-        if data is None:
+            elif self.known is None:
+                # Another process is loading the first frame; wait for its word.
+                deadline = time.time() + FIRST_LOAD_WAIT_SEC
+                while self.known is None and time.time() < deadline:
+                    time.sleep(0.2)
+                    self._read_shared()
+                if self.known is None:
+                    self._refresh()
+        meta = self.known
+        if meta is None:
             raise HTTPException(status_code=503, detail=f"{self.name} is unavailable from NOAA")
-        age = (datetime.now(timezone.utc) - data["valid"]).total_seconds()
-        if age > self.max_age_sec:
+        if (datetime.now(timezone.utc) - meta["valid"]).total_seconds() > self.max_age_sec:
             raise HTTPException(status_code=503, detail=f"{self.name} is stale")
-        return data
+        return meta
 
-    def png(self, data, cache_key, build):
+    # ---- pieces
+
+    def piece(self, meta: dict, window, cut):
+        """The PNG for one window of the frame `meta` describes.
+
+        `cut` takes the frame's values and returns the array to encode. None when
+        this process could only get a different frame; the caller then asks again
+        with `held()`.
+        """
+        cache_key = (meta["version"], window)
         with self.lock:
-            cached = self.png_cache.get((data["key"], cache_key))
-        if cached is not None:
-            return cached
-        body = build()
+            body = self.png_cache.get(cache_key)
+        if body is not None:
+            return body
+        redis_key = f"{REDIS_PREFIX}_png_{self.name}_{meta['version']}_" + "_".join(str(part) for part in window)
+        shared = _redis_get(redis_key)
+        if shared:
+            try:
+                body = base64.b64decode(shared)
+            except Exception:
+                body = None
+        if body is None:
+            data = self.data
+            if data is None or data["version"] != meta["version"]:
+                self._refresh()
+                data = self.data
+            if data is None or data["version"] != meta["version"]:
+                return None
+            body = png_bytes(np.ascontiguousarray(cut(data["values"])))
+            if len(body) <= REDIS_PIECE_MAX_BYTES and (_redis_has_room is None or _redis_has_room(len(body) * 4 // 3)):
+                _redis_set(redis_key, base64.b64encode(body).decode("ascii"), self.piece_ttl)
         with self.lock:
             if len(self.png_cache) >= 64:
                 self.png_cache.pop(next(iter(self.png_cache)))
-            self.png_cache[(data["key"], cache_key)] = body
+            self.png_cache[cache_key] = body
         return body
 
+    def held(self):
+        data = self.data
+        return _meta_of(data) if data is not None else None
 
-radar_layer = _Layer("radar", fetch_radar, RADAR_CHECK_SEC, RADAR_MAX_AGE_SEC)
+
+radar_layer = _Layer("radar", fetch_radar, RADAR_CHECK_SEC, RADAR_MAX_AGE_SEC, RADAR_PIECE_TTL)
 
 # The fields served on their model's own Lambert grid. Each is one byte per point.
 FIELDS = {
@@ -504,19 +627,20 @@ FIELDS = {
             hrrr_fetcher([("VUCSH", "0-6000 m"), ("VVCSH", "0-6000 m")], MS_TO_KT),
             HRRR_CHECK_SEC,
             HRRR_MAX_AGE_SEC,
+            FIELD_PIECE_TTL,
         ),
         "source": "NOAA HRRR 1 h forecast, 0-6 km wind shear",
         "kind": "forecast",
         "encoding": "u8; kt=v",
     },
     "gust": {
-        "layer": _Layer("gust", rtma_fetcher([("GUST", "10 m above ground")], MS_TO_KT), RTMA_CHECK_SEC, RTMA_MAX_AGE_SEC),
+        "layer": _Layer("gust", rtma_fetcher([("GUST", "10 m above ground")], MS_TO_KT), RTMA_CHECK_SEC, RTMA_MAX_AGE_SEC, FIELD_PIECE_TTL),
         "source": "NOAA RTMA Rapid Update analysis, 10 m wind gust",
         "kind": "analysis",
         "encoding": "u8; kt=v",
     },
     "cloud": {
-        "layer": _Layer("cloud", rtma_fetcher([("TCDC", "entire atmosphere")], 1.0), RTMA_CHECK_SEC, RTMA_MAX_AGE_SEC),
+        "layer": _Layer("cloud", rtma_fetcher([("TCDC", "entire atmosphere")], 1.0), RTMA_CHECK_SEC, RTMA_MAX_AGE_SEC, FIELD_PIECE_TTL),
         "source": "NOAA RTMA Rapid Update analysis, total cloud cover",
         "kind": "analysis",
         "encoding": "u8; percent=v",
@@ -596,7 +720,29 @@ def _not_modified(request: Request, etag: str) -> bool:
     return any(candidate.strip() == etag for candidate in sent.split(","))
 
 
-def install(fastapi_app: FastAPI) -> None:
+def _respond(layer: _Layer, request: Request, plan):
+    """Answer from a layer. `plan(meta)` gives (window, etag, headers, cut) or raises."""
+    meta = layer.meta()
+    for _ in range(2):
+        window, etag, headers, cut = plan(meta)
+        headers = {"ETag": etag, "X-Wx-Valid": _iso(meta["valid"]), **headers}
+        if _not_modified(request, etag):
+            return Response(status_code=304, headers=headers)
+        body = layer.piece(meta, window, cut)
+        if body is not None:
+            return Response(content=body, media_type="image/png", headers=headers)
+        # This process could only load a different frame than the one described.
+        meta = layer.held()
+        if meta is None:
+            break
+    raise HTTPException(status_code=503, detail=f"{layer.name} is unavailable from NOAA")
+
+
+def install(fastapi_app: FastAPI, redis_client=None, has_room=None) -> None:
+    """Add the routes. With a Redis client, processes share frames' pieces."""
+    global _redis, _redis_has_room
+    _redis, _redis_has_room = redis_client, has_room
+
     @fastapi_app.get("/wx/radar", tags=["Raw weather"])
     def raw_radar(
         request: Request,
@@ -610,32 +756,28 @@ def install(fastapi_app: FastAPI) -> None:
         `span` is the box size in degrees and `step` keeps every nth grid point.
         A point outside the mosaic gets 404, and the app reads NOAA's own tiles.
         """
-        data = radar_layer.current()
-        grid = data["grid"]
-        window = radar_window(grid, lat, lon, span)
-        if window is None:
-            raise HTTPException(status_code=404, detail="outside radar coverage")
-        row0, row1, col0, col1, north, west = window
-        etag = _etag("radar", data["key"].rsplit("_", 1)[-1], north, west, row1 - row0, col1 - col0, step)
-        headers = {
-            "ETag": etag,
-            "Cache-Control": "public, max-age=30",
-            "X-Wx-Valid": _iso(data["valid"]),
-            "X-Wx-Source": f"NOAA MRMS {MRMS_RADAR_PRODUCT}",
-            "X-Wx-North": f"{north:g}",
-            "X-Wx-West": f"{west:g}",
-            "X-Wx-Dlat": f"{grid['dy'] * step:g}",
-            "X-Wx-Dlon": f"{grid['dx'] * step:g}",
-            "X-Wx-Encoding": RADAR_ENCODING,
-        }
-        if _not_modified(request, etag):
-            return Response(status_code=304, headers=headers)
-        body = radar_layer.png(
-            data,
-            (row0, row1, col0, col1, step),
-            lambda: png_bytes(np.ascontiguousarray(data["values"][row0:row1:step, col0:col1:step])),
-        )
-        return Response(content=body, media_type="image/png", headers=headers)
+
+        def plan(meta):
+            grid = meta["grid"]
+            window = radar_window(grid, lat, lon, span)
+            if window is None:
+                raise HTTPException(status_code=404, detail="outside radar coverage")
+            row0, row1, col0, col1, north, west = window
+            headers = {
+                "Cache-Control": "public, max-age=30",
+                "X-Wx-Source": f"NOAA MRMS {MRMS_RADAR_PRODUCT}",
+                "X-Wx-North": f"{north:g}",
+                "X-Wx-West": f"{west:g}",
+                "X-Wx-Dlat": f"{grid['dy'] * step:g}",
+                "X-Wx-Dlon": f"{grid['dx'] * step:g}",
+                "X-Wx-Encoding": RADAR_ENCODING,
+            }
+            pieces = (row0, row1, col0, col1, step)
+            return pieces, _etag("radar", meta["version"], *pieces), headers, (
+                lambda values: values[row0:row1:step, col0:col1:step]
+            )
+
+        return _respond(radar_layer, request, plan)
 
     @fastapi_app.get("/wx/field/{name}", tags=["Raw weather"])
     def raw_field(
@@ -657,40 +799,35 @@ def install(fastapi_app: FastAPI) -> None:
             raise HTTPException(status_code=404, detail="unknown field")
         if (lat is None) != (lon is None):
             raise HTTPException(status_code=422, detail="lat and lon go together")
-        data = field["layer"].current()
-        grid = data["grid"]
-        if lat is None:
-            window = (0, grid["nx"], 0, grid["ny"])
-        else:
-            window = field_window(grid, lat, lon, span)
-            if window is None:
-                raise HTTPException(status_code=404, detail="outside the field's grid")
-        i0, i1, j0, j1 = window
-        etag = _etag(name, data["version"], i0, i1, j0, j1)
-        headers = {
-            "ETag": etag,
-            "Cache-Control": "public, max-age=60",
-            "X-Wx-Valid": _iso(data["valid"]),
-            "X-Wx-Kind": field["kind"],
-            "X-Wx-Source": field["source"],
-            "X-Wx-Encoding": field["encoding"],
-            "X-Wx-Grid": "lambert",
-            "X-Wx-Nx": str(grid["nx"]),
-            "X-Wx-Ny": str(grid["ny"]),
-            "X-Wx-I0": str(i0),
-            "X-Wx-J0": str(j0),
-            "X-Wx-Lat1": f"{grid['lat1']:.6f}",
-            "X-Wx-Lon1": f"{grid['lon1']:.6f}",
-            "X-Wx-Lad": f"{grid['lad']:g}",
-            "X-Wx-Lov": f"{grid['lov']:g}",
-            "X-Wx-Latin1": f"{grid['latin1']:g}",
-            "X-Wx-Latin2": f"{grid['latin2']:g}",
-            "X-Wx-Dx": f"{grid['dx']:g}",
-            "X-Wx-Dy": f"{grid['dy']:g}",
-        }
-        if _not_modified(request, etag):
-            return Response(status_code=304, headers=headers)
-        body = field["layer"].png(
-            data, window, lambda: png_bytes(np.ascontiguousarray(data["values"][j0:j1, i0:i1]))
-        )
-        return Response(content=body, media_type="image/png", headers=headers)
+
+        def plan(meta):
+            grid = meta["grid"]
+            if lat is None:
+                window = (0, grid["nx"], 0, grid["ny"])
+            else:
+                window = field_window(grid, lat, lon, span)
+                if window is None:
+                    raise HTTPException(status_code=404, detail="outside the field's grid")
+            i0, i1, j0, j1 = window
+            headers = {
+                "Cache-Control": "public, max-age=60",
+                "X-Wx-Kind": field["kind"],
+                "X-Wx-Source": field["source"],
+                "X-Wx-Encoding": field["encoding"],
+                "X-Wx-Grid": "lambert",
+                "X-Wx-Nx": str(grid["nx"]),
+                "X-Wx-Ny": str(grid["ny"]),
+                "X-Wx-I0": str(i0),
+                "X-Wx-J0": str(j0),
+                "X-Wx-Lat1": f"{grid['lat1']:.6f}",
+                "X-Wx-Lon1": f"{grid['lon1']:.6f}",
+                "X-Wx-Lad": f"{grid['lad']:g}",
+                "X-Wx-Lov": f"{grid['lov']:g}",
+                "X-Wx-Latin1": f"{grid['latin1']:g}",
+                "X-Wx-Latin2": f"{grid['latin2']:g}",
+                "X-Wx-Dx": f"{grid['dx']:g}",
+                "X-Wx-Dy": f"{grid['dy']:g}",
+            }
+            return window, _etag(name, meta["version"], *window), headers, (lambda values: values[j0:j1, i0:i1])
+
+        return _respond(field["layer"], request, plan)

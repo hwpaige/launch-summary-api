@@ -2,6 +2,7 @@
 import gzip
 import io
 import struct
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -96,8 +97,31 @@ def radar_data(packed=None, key="CONUS/x/MRMS_x_20261129-230800.grib2.gz", valid
         packed[0:100, 0:100] = 0  # -999: no coverage
         packed[150:250, 250:350] = 9990 + 350  # 35 dBZ
     decoded = rw.decode_radar(latlon_message(packed))
-    decoded.update({"key": key, "valid": valid or datetime.now(timezone.utc)})
+    decoded.update(
+        {"key": key, "valid": valid or datetime.now(timezone.utc), "version": key.rsplit("_", 1)[-1].split(".")[0]}
+    )
     return decoded
+
+
+class FakeRedis:
+    """The few commands raw_weather uses, with no expiry."""
+
+    def __init__(self):
+        self.store = {}
+        self.broken = False
+
+    def get(self, key):
+        if self.broken:
+            raise ConnectionError("redis down")
+        return self.store.get(key)
+
+    def set(self, key, value, ex=None, nx=False):
+        if self.broken:
+            raise ConnectionError("redis down")
+        if nx and key in self.store:
+            return None
+        self.store[key] = value
+        return True
 
 
 class GribReadingTests(unittest.TestCase):
@@ -195,6 +219,12 @@ class PlacementTests(unittest.TestCase):
         self.assertIsNone(rw.radar_window(grid, 64.8, -147.7, 10))
 
 
+def hold(layer, data):
+    layer.data = data
+    layer.known = rw._meta_of(data)
+    layer.checked_at = time.time()
+
+
 class RouteTests(unittest.TestCase):
     def setUp(self):
         rw.reset_state()
@@ -206,8 +236,7 @@ class RouteTests(unittest.TestCase):
         rw.reset_state()
 
     def _hold(self, layer, data):
-        layer.data = data
-        layer.checked_at = __import__("time").monotonic()
+        hold(layer, data)
 
     def test_radar_crop_is_a_png_of_values(self):
         self._hold(rw.radar_layer, radar_data())
@@ -271,6 +300,7 @@ class RouteTests(unittest.TestCase):
 
         with mock.patch.object(rw, "_get", side_effect=fake_get):
             got = rw.fetch_radar()
+            self.assertEqual(got["version"], "20261129-230800")
             self.assertEqual(got["valid"], datetime(2026, 11, 29, 23, 8, 0, tzinfo=timezone.utc))
             self.assertTrue((got["values"] == 42).all())
             # The same newest key means nothing is downloaded or decoded again.
@@ -318,6 +348,90 @@ class RouteTests(unittest.TestCase):
             got = rw.FIELDS["shear"]["layer"].fetch(None, now)
         self.assertEqual(got["version"], "2026112922")
         self.assertEqual(got["valid"], datetime(2026, 11, 29, 23, 0, tzinfo=timezone.utc))
+
+
+class SharedCacheTests(unittest.TestCase):
+    """Two layers on one fake Redis stand in for two server processes."""
+
+    PARAMS = {"lat": 38.0, "lon": -97.0, "span": 2}
+
+    def setUp(self):
+        rw.reset_state()
+        self.redis = FakeRedis()
+        app = FastAPI()
+        rw.install(app, redis_client=self.redis, has_room=lambda nbytes: True)
+        self.client = TestClient(app)
+        self.other = rw._Layer("radar", None, rw.RADAR_CHECK_SEC, rw.RADAR_MAX_AGE_SEC, rw.RADAR_PIECE_TTL)
+
+    def tearDown(self):
+        rw.reset_state()
+        rw._redis, rw._redis_has_room = None, None
+
+    def _window(self, meta):
+        row0, row1, col0, col1, _, _ = rw.radar_window(meta["grid"], 38.0, -97.0, 2)
+        return (row0, row1, col0, col1, 1), (lambda values: values[row0:row1, col0:col1])
+
+    def test_a_second_process_serves_a_piece_without_downloading(self):
+        data = radar_data()
+        with mock.patch.object(rw.radar_layer, "fetch", return_value=data) as fetch:
+            first = self.client.get("/wx/radar", params=self.PARAMS)
+        self.assertEqual((first.status_code, fetch.call_count), (200, 1))
+        self.other.fetch = mock.Mock(side_effect=AssertionError("the second process must not ask NOAA"))
+        meta = self.other.meta()
+        self.assertEqual(meta["version"], data["version"])
+        self.assertEqual(meta["valid"], data["valid"].replace(microsecond=0))
+        window, cut = self._window(meta)
+        self.assertEqual(self.other.piece(meta, window, cut), first.content)
+        self.assertIsNone(self.other.data)
+
+    def test_a_piece_nobody_cut_makes_the_second_process_download(self):
+        data = radar_data()
+        with mock.patch.object(rw.radar_layer, "fetch", return_value=data):
+            self.client.get("/wx/radar", params=self.PARAMS)
+        self.other.fetch = mock.Mock(return_value=data)
+        meta = self.other.meta()
+        body = self.other.piece(meta, (0, 50, 0, 50, 1), lambda values: values[0:50, 0:50])
+        self.assertEqual(np.asarray(Image.open(io.BytesIO(body))).shape, (50, 50))
+        self.assertEqual(self.other.fetch.call_count, 1)
+
+    def test_only_the_lock_holder_checks_noaa(self):
+        data = radar_data()
+        with mock.patch.object(rw.radar_layer, "fetch", return_value=data):
+            self.client.get("/wx/radar", params=self.PARAMS)
+        # Both processes now find the layer due for a check; the lock is already held.
+        stale = time.time() - rw.RADAR_CHECK_SEC - 1
+        doc = __import__("json").loads(self.redis.store["rawwx_v1_meta_radar"])
+        doc["checked"] = stale
+        self.redis.store["rawwx_v1_meta_radar"] = __import__("json").dumps(doc)
+        self.other.fetch = mock.Mock(side_effect=AssertionError("not the lock holder"))
+        self.assertEqual(self.other.meta()["version"], data["version"])
+        self.other.fetch.assert_not_called()
+
+    def test_no_room_keeps_pieces_out_of_redis(self):
+        rw._redis_has_room = lambda nbytes: False
+        with mock.patch.object(rw.radar_layer, "fetch", return_value=radar_data()):
+            self.assertEqual(self.client.get("/wx/radar", params=self.PARAMS).status_code, 200)
+        self.assertFalse([key for key in self.redis.store if "_png_" in key])
+
+    def test_redis_down_falls_back_to_this_process(self):
+        self.redis.broken = True
+        with mock.patch.object(rw.radar_layer, "fetch", return_value=radar_data()) as fetch:
+            for _ in range(2):
+                self.assertEqual(self.client.get("/wx/radar", params=self.PARAMS).status_code, 200)
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_a_newer_frame_than_described_is_served_as_itself(self):
+        old = radar_data()
+        new = radar_data(key="CONUS/x/MRMS_x_20261129-231000.grib2.gz")
+        with mock.patch.object(rw.radar_layer, "fetch", return_value=old):
+            self.client.get("/wx/radar", params=self.PARAMS)
+        # Another process asked for an uncut piece of the old frame, and NOAA has moved on.
+        rw.radar_layer.data = None
+        rw.radar_layer.png_cache = {}
+        with mock.patch.object(rw.radar_layer, "fetch", return_value=new):
+            response = self.client.get("/wx/radar", params={"lat": 37.0, "lon": -96.0, "span": 2})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("20261129-231000", response.headers["etag"])
 
 
 if __name__ == "__main__":
