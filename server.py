@@ -6,14 +6,19 @@ target so token registration and the end-push loop start with the dyno.
 
 import app as app_module
 import live_activity_push
-import raw_weather
 
 live_activity_push.install(app_module.app)
-raw_weather.install(
-    app_module.app,
-    redis_client=app_module.r,
-    has_room=getattr(app_module, "_redis_has_room", None),
-)
+try:
+    # Optional: a failure here (a missing wheel, say) must not stop the launch API.
+    import raw_weather
+
+    raw_weather.install(
+        app_module.app,
+        redis_client=app_module.r,
+        has_room=getattr(app_module, "_redis_has_room", None),
+    )
+except Exception as e:  # pragma: no cover - only on a broken deploy
+    print(f"raw weather routes not installed: {e}")
 if getattr(app_module, "_background_enabled", False):
     live_activity_push.start_worker()
 
