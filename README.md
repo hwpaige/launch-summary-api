@@ -563,3 +563,14 @@ The API utilizes a **Timer-Based Refresh Strategy** to ensure stability and spee
 
 ## License
 MIT
+
+---
+
+## Raw weather grids
+
+Compact numerical weather for the app's own overlays. NOAA publishes each field for the whole country (radar about 2 MB a frame, an RTMA field about 6 MB); these routes send the area around one place as an 8-bit PNG whose grey levels are values, not colours. The `X-Wx-Encoding` header says how to read a level, and `X-Wx-Valid` is the data's time. Frames are fetched from NOAA on demand, so nothing is fetched while nobody asks. The encoded pieces and the newest frame's description are shared through Redis, so one process checks NOAA at a time and most processes never download a frame. Each route answers `If-None-Match` with 304.
+
+*   `GET /wx/radar?lat=&lon=&span=10&step=1`: MRMS base reflectivity, 0.01 degree, about every 2 minutes. `span` is the box in degrees (2 to 20). 404 outside the mosaic.
+*   `GET /wx/field/{name}?lat=&lon=&span=10`: `shear` (HRRR 1 hour forecast, 0-6 km, knots), `gust` and `cloud` (RTMA Rapid Update analysis every 15 minutes, knots and percent). Values stay on NOAA's Lambert grid, described in the headers, with the first row at the southern edge; `X-Wx-I0` and `X-Wx-J0` place a cropped piece in the whole grid. Without `lat` and `lon` the whole grid is sent.
+*   `X-Wx-Refreshing: 1` means a newer frame was being fetched when the answer was sent; asking again a few seconds later with `If-None-Match` gets it, or a 304.
+*   503 means NOAA could not be read or the data is too old; the app then reads NOAA directly.
