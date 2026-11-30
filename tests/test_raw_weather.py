@@ -51,7 +51,7 @@ def _sec5(points, template, reference, binary, decimal, bits):
     )
 
 
-def latlon_message(packed, north=40.0, west=-100.0, step=0.01, reference=-999.0, decimal=1):
+def latlon_message(packed, north=40.0, west=-100.0, step=0.01, reference=-999.0, decimal=1, bits=16):
     """An MRMS style message: 16-bit PNG packing on a lat/lon grid."""
     ny, nx = packed.shape
     sec3 = bytearray(67)
@@ -63,9 +63,9 @@ def latlon_message(packed, north=40.0, west=-100.0, step=0.01, reference=-999.0,
     sec3[62:66] = struct.pack(">I", int(round(step * 1e6)))
     sec3[66] = 0
     png = io.BytesIO()
-    Image.fromarray(packed.astype(np.uint16)).save(png, "PNG")
+    Image.fromarray(packed.astype(np.uint16 if bits == 16 else np.uint8)).save(png, "PNG")
     scaled_reference = reference * 10**decimal
-    return _message(bytes(sec3), _sec5(nx * ny, 41, scaled_reference, 0, decimal, 16), png.getvalue())
+    return _message(bytes(sec3), _sec5(nx * ny, 41, scaled_reference, 0, decimal, bits), png.getvalue())
 
 
 HRRR_GRID = dict(lat1=21.138123, lon1=237.280472, lad=38.5, lov=262.5, dx=3000.0, latin=38.5)
@@ -132,6 +132,31 @@ class GribReadingTests(unittest.TestCase):
         # -999 none, -99 and -0.1 no echo, 0 dBZ, 0.5 dBZ, 35 dBZ, off the top of the scale
         self.assertEqual(values.tolist(), [0, 1, 1, 2, 3, 72, 255])
         self.assertEqual((72 - 2) / 2, 35.0)
+
+    def test_other_mrms_products_keep_their_own_scales(self):
+        # Rain rate: -3 no coverage, 0 none, 0.2 mm/h is the least drawn and must not round to none.
+        packed = np.array([[0, 30, 32, 35, 280, 3000]], dtype=np.uint16)  # -3, 0, 0.2, 0.5, 25, 297 mm/h
+        message = latlon_message(packed, reference=-3.0, decimal=1)
+        values = rw.decode_radar(message, rw.MRMS_PRODUCTS["rain"])["values"][0]
+        self.assertEqual(values.tolist(), [0, 1, 3, 3, 52, 255])
+        self.assertEqual((52 - 2) / 2, 25.0)
+        # Echo tops in km: -3 no coverage, -1 none, 0.5 km, 12 km.
+        packed = np.array([[0, 2000, 3500, 15000]], dtype=np.uint16)
+        message = latlon_message(packed, reference=-3.0, decimal=3)
+        values = rw.decode_radar(message, rw.MRMS_PRODUCTS["echotop18"])["values"][0]
+        self.assertEqual(values.tolist(), [0, 1, 8, 146])
+        self.assertEqual((146 - 2) / 12, 12.0)
+        # Liquid: below 0.5 kg/m2 is none.
+        packed = np.array([[0, 20, 33, 35, 130]], dtype=np.uint16)  # -3, -1, 0.3, 0.5, 10
+        message = latlon_message(packed, reference=-3.0, decimal=1)
+        values = rw.decode_radar(message, rw.MRMS_PRODUCTS["vil"])["values"][0]
+        self.assertEqual(values.tolist(), [0, 1, 1, 4, 32])
+
+    def test_eight_bit_mrms_packing_is_read(self):
+        packed = np.array([[0, 20, 35, 130]], dtype=np.uint8)
+        message = latlon_message(packed, reference=-3.0, decimal=1, bits=8)
+        values = rw.decode_radar(message, rw.MRMS_PRODUCTS["vil"])["values"][0]
+        self.assertEqual(values.tolist(), [0, 1, 4, 32])
 
     def test_radar_grid_is_read_from_the_file(self):
         grid = rw.decode_radar(latlon_message(np.zeros((30, 50), dtype=np.uint16)))["grid"]
@@ -322,6 +347,56 @@ class RouteTests(unittest.TestCase):
             again = self.client.get("/wx/radar", params=params, headers={"If-None-Match": response.headers["etag"]})
         self.assertEqual(again.status_code, 200)
         self.assertIn("20261129-231000", again.headers["etag"])
+
+    def test_other_products_have_their_own_route_and_encoding(self):
+        packed = np.full((400, 600), 30, dtype=np.uint16)
+        packed[150:250, 250:350] = 30 + 100  # 10 kg/m2
+        decoded = rw.decode_radar(latlon_message(packed, reference=-3.0, decimal=1), rw.MRMS_PRODUCTS["vil"])
+        decoded.update({"key": "k", "valid": datetime.now(timezone.utc), "version": "20261129-230800"})
+        self._hold(rw.MRMS_LAYERS["vil"], decoded)
+        response = self.client.get("/wx/mrms/vil", params={"lat": 38.0, "lon": -97.0, "span": 2})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("kg/m2=(v-2)/3", response.headers["x-wx-encoding"])
+        self.assertIn("VIL_00.50", response.headers["x-wx-source"])
+        image = np.asarray(Image.open(io.BytesIO(response.content)))
+        self.assertEqual(int(image[60, 60]), 32)
+        self.assertEqual(self.client.get("/wx/mrms/nope", params={"lat": 38.0, "lon": -97.0}).status_code, 404)
+
+    def test_mrms_radar_is_the_same_as_the_radar_route(self):
+        self._hold(rw.radar_layer, radar_data())
+        params = {"lat": 38.0, "lon": -97.0, "span": 2}
+        self.assertEqual(self.client.get("/wx/mrms/radar", params=params).content, self.client.get("/wx/radar", params=params).content)
+
+    def test_a_process_holds_only_a_few_mosaics(self):
+        params = {"lat": 38.0, "lon": -97.0, "span": 2}
+        for name in ("radar", "rain", "vil"):
+            self._hold(rw.MRMS_LAYERS[name], radar_data())
+            self.assertEqual(self.client.get(f"/wx/mrms/{name}", params=params).status_code, 200)
+        held = [name for name, layer in rw.MRMS_LAYERS.items() if layer.data is not None]
+        self.assertEqual(held, ["rain", "vil"])
+        # The piece already cut for radar is still served, with no download.
+        with mock.patch.object(rw.radar_layer, "fetch", side_effect=AssertionError("no download for a cut piece")):
+            self.assertEqual(self.client.get("/wx/mrms/radar", params=params).status_code, 200)
+
+    def test_checking_on_a_let_go_frame_does_not_download_it_again(self):
+        data = radar_data()
+        self._hold(rw.radar_layer, data)
+        rw.radar_layer.data = None
+        rw.radar_layer.checked_at = time.time() - rw.RADAR_CHECK_SEC - 1
+        seen = []
+
+        def fetch(previous):
+            seen.append(previous)
+            return previous  # NOAA's newest is still the frame already known
+
+        with mock.patch.object(rw.radar_layer, "fetch", side_effect=fetch):
+            self.assertEqual(rw.radar_layer.meta()["version"], data["version"])
+            deadline = time.time() + 2
+            while rw.radar_layer.refresh_lock.locked() and time.time() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(seen[0]["key"], data["key"])
+        self.assertIsNone(rw.radar_layer.data)
+        self.assertLess(time.time() - rw.radar_layer.checked_at, 5)
 
     def test_radar_download_path(self):
         packed = np.full((40, 60), 9990 + 200, dtype=np.uint16)

@@ -50,6 +50,51 @@ FIELD_PIECE_TTL = 20 * 60
 FETCH_TIMEOUT = (5, 30)
 
 RADAR_ENCODING = "u8; 0=no coverage; 1=no echo (below 0 dBZ); dBZ=(v-2)/2"
+
+# The MRMS products served, all on the radar's grid. A byte is 0 where NOAA has no
+# coverage, 1 where there is nothing to draw, and from 2 up a value in steps of
+# 1/`per_unit`. `nothing_below` is the smallest value worth drawing, and a value
+# at or above it is never rounded down to "nothing".
+MRMS_PRODUCTS = {
+    "radar": {
+        "product": MRMS_RADAR_PRODUCT,
+        "per_unit": 2,
+        "nothing_below": 0.0,
+        "missing_at_or_below": -500.0,
+        "encoding": RADAR_ENCODING,
+    },
+    "rain": {
+        "product": "PrecipRate_00.00",
+        "per_unit": 2,
+        "nothing_below": 0.2,
+        "missing_at_or_below": -2.0,
+        "encoding": "u8; 0=no coverage; 1=none (below 0.2 mm/h); mm/h=(v-2)/2",
+    },
+    "echotop18": {
+        "product": "EchoTop_18_00.50",
+        "per_unit": 12,
+        "nothing_below": 0.01,
+        "missing_at_or_below": -2.0,
+        "encoding": "u8; 0=no coverage; 1=none; km=(v-2)/12",
+    },
+    "echotop50": {
+        "product": "EchoTop_50_00.50",
+        "per_unit": 12,
+        "nothing_below": 0.01,
+        "missing_at_or_below": -2.0,
+        "encoding": "u8; 0=no coverage; 1=none; km=(v-2)/12",
+    },
+    "vil": {
+        "product": "VIL_00.50",
+        "per_unit": 3,
+        "nothing_below": 0.5,
+        "missing_at_or_below": -2.0,
+        "encoding": "u8; 0=no coverage; 1=none (below 0.5 kg/m2); kg/m2=(v-2)/3",
+    },
+}
+# Each held mosaic is 24.5 MB, so a process keeps the values of only this many
+# products at once. Pieces already cut stay cached either way.
+MRMS_HELD_MAX = 2
 RADAR_MIN_SPAN = 2
 RADAR_MAX_SPAN = 20
 MS_TO_KT = 1.943844
@@ -191,28 +236,36 @@ def unpack_simple(sec5: bytes, sec7: bytes) -> np.ndarray:
     return out
 
 
-def radar_lookup(pack: dict) -> np.ndarray:
-    """Packed 16-bit value to the byte the app receives.
+def mrms_lookup(pack: dict, spec: dict) -> np.ndarray:
+    """Packed value to the byte the app receives, for one MRMS product.
 
     Going through a 65,536 entry table keeps the 24.5 million point mosaic in
     integers, so no float copy of the grid is ever made.
     """
     packed = np.arange(65536, dtype=np.float64)
-    dbz = (pack["reference"] + packed * 2.0 ** pack["binary_scale"]) / 10.0 ** pack["decimal_scale"]
-    out = np.clip(np.round(dbz * 2) + 2, 2, 255)
-    out[dbz < 0] = 1
-    out[dbz <= -500] = 0
+    value = (pack["reference"] + packed * 2.0 ** pack["binary_scale"]) / 10.0 ** pack["decimal_scale"]
+    steps = np.round(value * spec["per_unit"])
+    if spec["nothing_below"] > 0:
+        steps = np.maximum(steps, 1)
+    out = np.clip(steps + 2, 2, 255)
+    out[value < spec["nothing_below"]] = 1
+    out[value <= spec["missing_at_or_below"]] = 0
     return out.astype(np.uint8)
 
 
-def decode_radar(raw: bytes) -> dict:
-    """An MRMS reflectivity message (PNG packing) as a one byte per point grid."""
+def radar_lookup(pack: dict) -> np.ndarray:
+    return mrms_lookup(pack, MRMS_PRODUCTS["radar"])
+
+
+def decode_radar(raw: bytes, spec: dict = None) -> dict:
+    """An MRMS message (PNG packing, 8 or 16 bits) as a one byte per point grid."""
+    spec = spec or MRMS_PRODUCTS["radar"]
     sec = sections(split_messages(raw)[0])
     pack = packing(sec[5])
     if pack["template"] != 41:
         raise RawWeatherError(f"packing template {pack['template']} is not PNG packing")
-    if pack["bits"] != 16:
-        raise RawWeatherError(f"{pack['bits']}-bit radar packing is not supported")
+    if pack["bits"] not in (8, 16):
+        raise RawWeatherError(f"{pack['bits']}-bit MRMS packing is not supported")
     grid = latlon_grid(sec[3])
     try:
         image = Image.open(io.BytesIO(sec[7][5:]))
@@ -221,7 +274,9 @@ def decode_radar(raw: bytes) -> dict:
         raise RawWeatherError(f"radar PNG did not decode: {e}") from e
     if image.size != (grid["nx"], grid["ny"]):
         raise RawWeatherError("radar PNG size does not match its grid")
-    lookup = radar_lookup(pack)
+    if image.mode not in ("L", "I;16", "I;16B", "I"):
+        raise RawWeatherError(f"unexpected MRMS PNG mode {image.mode}")
+    lookup = mrms_lookup(pack, spec)
     values = np.empty((grid["ny"], grid["nx"]), dtype=np.uint8)
     # In bands of rows, so the 16-bit mosaic is never copied whole.
     band = 250
@@ -311,13 +366,13 @@ def radar_key_time(key: str) -> datetime:
     return datetime.strptime(match.group(1) + match.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
 
 
-def latest_radar_key(now: datetime = None, after: str = None) -> str:
-    """The newest radar file's key. Listing from the last known key keeps it to one small page."""
+def latest_mrms_key(product: str, now: datetime = None, after: str = None) -> str:
+    """The newest file's key. Listing from the last known key keeps it to one small page."""
     now = now or datetime.now(timezone.utc)
     for day in (now, now - timedelta(days=1)):
-        prefix = f"CONUS/{MRMS_RADAR_PRODUCT}/{day:%Y%m%d}/"
+        prefix = f"CONUS/{product}/{day:%Y%m%d}/"
         start = after if after and after.startswith(prefix) else (
-            f"{prefix}MRMS_{MRMS_RADAR_PRODUCT}_{day:%Y%m%d}-{max(day.hour - 1, 0):02d}" if day is now else prefix
+            f"{prefix}MRMS_{product}_{day:%Y%m%d}-{max(day.hour - 1, 0):02d}" if day is now else prefix
         )
         listing = _get(
             f"{MRMS_BUCKET}/?list-type=2&prefix={prefix}&start-after={start}"
@@ -327,16 +382,27 @@ def latest_radar_key(now: datetime = None, after: str = None) -> str:
             return keys[-1]
         if after and after.startswith(prefix):
             return after
-    raise RawWeatherError("no radar file listed")
+    raise RawWeatherError(f"no {product} file listed")
+
+
+def latest_radar_key(now: datetime = None, after: str = None) -> str:
+    return latest_mrms_key(MRMS_RADAR_PRODUCT, now, after)
+
+
+def mrms_fetcher(spec: dict):
+    def fetch(previous: dict = None) -> dict:
+        key = latest_mrms_key(spec["product"], after=(previous or {}).get("key"))
+        if previous and previous.get("key") == key:
+            return previous
+        decoded = decode_radar(gzip.decompress(_get(f"{MRMS_BUCKET}/{key}")), spec)
+        decoded.update({"key": key, "valid": radar_key_time(key), "version": key.rsplit("_", 1)[-1].split(".")[0]})
+        return decoded
+
+    return fetch
 
 
 def fetch_radar(previous: dict = None) -> dict:
-    key = latest_radar_key(after=(previous or {}).get("key"))
-    if previous and previous.get("key") == key:
-        return previous
-    decoded = decode_radar(gzip.decompress(_get(f"{MRMS_BUCKET}/{key}")))
-    decoded.update({"key": key, "valid": radar_key_time(key), "version": key.rsplit("_", 1)[-1].split(".")[0]})
-    return decoded
+    return mrms_fetcher(MRMS_PRODUCTS["radar"])(previous)
 
 
 def index_ranges(index_text: str, wanted) -> list:
@@ -528,11 +594,20 @@ class _Layer:
         doc = {"key": meta["key"], "version": meta["version"], "valid": _iso(meta["valid"]), "grid": meta["grid"], "checked": checked}
         _redis_set(self._meta_key(), json.dumps(doc), self.max_age_sec)
 
-    def _refresh(self) -> bool:
-        """Ask NOAA for the newest frame and hold it. False when that failed."""
+    def _refresh(self, need_values: bool = False) -> bool:
+        """Ask NOAA for the newest frame and hold it. False when that failed.
+
+        With `need_values` the frame is downloaded even if it is the one already
+        known, because a piece has to be cut from it.
+        """
         with self.refresh_lock:
+            # A process that let a frame's values go still knows which frame it was,
+            # so an unchanged frame is not downloaded again just to check on it.
+            previous = self.data
+            if previous is None and self.known is not None and not need_values:
+                previous = dict(self.known, values=None)
             try:
-                fresh = self.fetch(self.data)
+                fresh = self.fetch(previous)
             except Exception as e:
                 print(f"raw weather: {self.name} refresh failed: {e}")
                 with self.lock:
@@ -540,8 +615,13 @@ class _Layer:
                     self.checked_at = max(self.checked_at, time.time() - self.check_sec + min(self.check_sec, 15))
                 return False
             now = time.time()
+            if fresh.get("values") is None:
+                with self.lock:
+                    self.checked_at = now
+                self._write_shared(_meta_of(fresh), now)
+                return True
             with self.lock:
-                if self.data is None or fresh["version"] != self.data["version"]:
+                if self.known is None or fresh["version"] != self.known["version"]:
                     self.png_cache = {}
                 self.data = fresh
                 self.known, self.checked_at = _meta_of(fresh), now
@@ -606,7 +686,7 @@ class _Layer:
         if body is None:
             data = self.data
             if data is None or data["version"] != meta["version"]:
-                self._refresh()
+                self._refresh(need_values=True)
                 data = self.data
             if data is None or data["version"] != meta["version"]:
                 return None
@@ -624,7 +704,25 @@ class _Layer:
         return _meta_of(data) if data is not None else None
 
 
-radar_layer = _Layer("radar", fetch_radar, RADAR_CHECK_SEC, RADAR_MAX_AGE_SEC, RADAR_PIECE_TTL)
+MRMS_LAYERS = {
+    name: _Layer(name, fetch_radar if name == "radar" else mrms_fetcher(spec), RADAR_CHECK_SEC, RADAR_MAX_AGE_SEC, RADAR_PIECE_TTL)
+    for name, spec in MRMS_PRODUCTS.items()
+}
+radar_layer = MRMS_LAYERS["radar"]
+_mrms_used = []  # names of the layers holding values, least recently used first
+_mrms_used_lock = threading.Lock()
+
+
+def _note_mrms_use(name: str):
+    """Keep the values of the few products asked for most recently."""
+    with _mrms_used_lock:
+        if name in _mrms_used:
+            _mrms_used.remove(name)
+        _mrms_used.append(name)
+        held = [n for n in _mrms_used if MRMS_LAYERS[n].data is not None]
+        for old in held[: max(len(held) - MRMS_HELD_MAX, 0)]:
+            MRMS_LAYERS[old].data = None
+            _mrms_used.remove(old)
 
 # The fields served on their model's own Lambert grid. Each is one byte per point.
 FIELDS = {
@@ -661,7 +759,9 @@ METRES_PER_DEGREE = 111195.0
 
 
 def reset_state():
-    radar_layer.reset()
+    for layer in MRMS_LAYERS.values():
+        layer.reset()
+    del _mrms_used[:]
     for field in FIELDS.values():
         field["layer"].reset()
 
@@ -753,6 +853,36 @@ def install(fastapi_app: FastAPI, redis_client=None, has_room=None) -> None:
     global _redis, _redis_has_room
     _redis, _redis_has_room = redis_client, has_room
 
+    def mrms_piece(name: str, request: Request, lat: float, lon: float, span: int, step: int):
+        spec = MRMS_PRODUCTS.get(name)
+        if spec is None:
+            raise HTTPException(status_code=404, detail="unknown product")
+
+        def plan(meta):
+            grid = meta["grid"]
+            window = radar_window(grid, lat, lon, span)
+            if window is None:
+                raise HTTPException(status_code=404, detail="outside radar coverage")
+            row0, row1, col0, col1, north, west = window
+            headers = {
+                "Cache-Control": "public, max-age=30",
+                "X-Wx-Source": f"NOAA MRMS {spec['product']}",
+                "X-Wx-North": f"{north:g}",
+                "X-Wx-West": f"{west:g}",
+                "X-Wx-Dlat": f"{grid['dy'] * step:g}",
+                "X-Wx-Dlon": f"{grid['dx'] * step:g}",
+                "X-Wx-Encoding": spec["encoding"],
+            }
+            pieces = (row0, row1, col0, col1, step)
+            return pieces, _etag(name, meta["version"], *pieces), headers, (
+                lambda values: values[row0:row1:step, col0:col1:step]
+            )
+
+        try:
+            return _respond(MRMS_LAYERS[name], request, plan)
+        finally:
+            _note_mrms_use(name)
+
     @fastapi_app.get("/wx/radar", tags=["Raw weather"])
     def raw_radar(
         request: Request,
@@ -766,28 +896,22 @@ def install(fastapi_app: FastAPI, redis_client=None, has_room=None) -> None:
         `span` is the box size in degrees and `step` keeps every nth grid point.
         A point outside the mosaic gets 404, and the app reads NOAA's own tiles.
         """
+        return mrms_piece("radar", request, lat, lon, span, step)
 
-        def plan(meta):
-            grid = meta["grid"]
-            window = radar_window(grid, lat, lon, span)
-            if window is None:
-                raise HTTPException(status_code=404, detail="outside radar coverage")
-            row0, row1, col0, col1, north, west = window
-            headers = {
-                "Cache-Control": "public, max-age=30",
-                "X-Wx-Source": f"NOAA MRMS {MRMS_RADAR_PRODUCT}",
-                "X-Wx-North": f"{north:g}",
-                "X-Wx-West": f"{west:g}",
-                "X-Wx-Dlat": f"{grid['dy'] * step:g}",
-                "X-Wx-Dlon": f"{grid['dx'] * step:g}",
-                "X-Wx-Encoding": RADAR_ENCODING,
-            }
-            pieces = (row0, row1, col0, col1, step)
-            return pieces, _etag("radar", meta["version"], *pieces), headers, (
-                lambda values: values[row0:row1:step, col0:col1:step]
-            )
+    @fastapi_app.get("/wx/mrms/{name}", tags=["Raw weather"])
+    def raw_mrms(
+        name: str,
+        request: Request,
+        lat: float = Query(..., ge=-90, le=90),
+        lon: float = Query(..., ge=-180, le=180),
+        span: int = Query(10, ge=RADAR_MIN_SPAN, le=RADAR_MAX_SPAN),
+        step: int = Query(1, ge=1, le=4),
+    ):
+        """An MRMS product (radar, rain, echotop18, echotop50, vil), as /wx/radar sends radar.
 
-        return _respond(radar_layer, request, plan)
+        `X-Wx-Encoding` says how each product's bytes read.
+        """
+        return mrms_piece(name, request, lat, lon, span, step)
 
     @fastapi_app.get("/wx/field/{name}", tags=["Raw weather"])
     def raw_field(
