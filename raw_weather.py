@@ -435,6 +435,8 @@ REDIS_LOCK_SEC = 45
 # A piece larger than this stays out of Redis.
 REDIS_PIECE_MAX_BYTES = 600_000
 FIRST_LOAD_WAIT_SEC = 8
+# How long a request waits for a refresh it started before answering with the old frame.
+REFRESH_WAIT_SEC = 1.5
 
 
 def _redis_get(key):
@@ -473,7 +475,7 @@ class _Layer:
     """One dataset: what the newest frame is, its values, and the pieces cut from it.
 
     Nothing runs on a timer. A request that finds the layer due for a check starts
-    one, and is answered from what is already held.
+    one, waits a moment for it, and is otherwise answered from what is already held.
 
     With Redis, processes share two things: the description of the newest frame,
     and the encoded pieces. So one process asks NOAA per check, and a process can
@@ -557,7 +559,12 @@ class _Layer:
             mine = _take_lock(lock_key)
             if mine and self.known is not None:
                 if not self.refresh_lock.locked():
-                    threading.Thread(target=self._refresh, daemon=True, name=f"rawwx-{self.name}").start()
+                    worker = threading.Thread(target=self._refresh, daemon=True, name=f"rawwx-{self.name}")
+                    worker.start()
+                    # A short wait, so a lone viewer who asks once per refresh gets the
+                    # new frame and not the one before it. Past this the old frame is
+                    # sent with X-Wx-Refreshing, and the app asks again shortly.
+                    worker.join(REFRESH_WAIT_SEC)
             elif mine:
                 self._refresh()
             elif self.known is None:
@@ -726,6 +733,9 @@ def _respond(layer: _Layer, request: Request, plan):
     for _ in range(2):
         window, etag, headers, cut = plan(meta)
         headers = {"ETag": etag, "X-Wx-Valid": _iso(meta["valid"]), **headers}
+        if layer.refresh_lock.locked():
+            # A newer frame may be seconds away: worth one more ask with If-None-Match.
+            headers["X-Wx-Refreshing"] = "1"
         if _not_modified(request, etag):
             return Response(status_code=304, headers=headers)
         body = layer.piece(meta, window, cut)

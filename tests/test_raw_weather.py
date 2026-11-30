@@ -2,6 +2,7 @@
 import gzip
 import io
 import struct
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -289,6 +290,38 @@ class RouteTests(unittest.TestCase):
             for _ in range(3):
                 self.assertEqual(self.client.get("/wx/radar", params={"lat": 38.0, "lon": -97.0}).status_code, 200)
         self.assertEqual(fetch.call_count, 1)
+
+    def test_a_due_check_that_is_quick_serves_the_new_frame_at_once(self):
+        self._hold(rw.radar_layer, radar_data())
+        rw.radar_layer.checked_at = time.time() - rw.RADAR_CHECK_SEC - 1
+        newer = radar_data(key="CONUS/x/MRMS_x_20261129-231000.grib2.gz")
+        with mock.patch.object(rw.radar_layer, "fetch", return_value=newer):
+            response = self.client.get("/wx/radar", params={"lat": 38.0, "lon": -97.0, "span": 2})
+        self.assertIn("20261129-231000", response.headers["etag"])
+        self.assertNotIn("x-wx-refreshing", response.headers)
+
+    def test_a_due_check_that_is_slow_serves_the_old_frame_and_says_so(self):
+        self._hold(rw.radar_layer, radar_data())
+        rw.radar_layer.checked_at = time.time() - rw.RADAR_CHECK_SEC - 1
+        newer = radar_data(key="CONUS/x/MRMS_x_20261129-231000.grib2.gz")
+        release = threading.Event()
+
+        def slow(previous):
+            release.wait(5)
+            return newer
+
+        params = {"lat": 38.0, "lon": -97.0, "span": 2}
+        with mock.patch.object(rw, "REFRESH_WAIT_SEC", 0.05), mock.patch.object(rw.radar_layer, "fetch", side_effect=slow):
+            response = self.client.get("/wx/radar", params=params)
+            self.assertIn("20261129-230800", response.headers["etag"])
+            self.assertEqual(response.headers["x-wx-refreshing"], "1")
+            release.set()
+            deadline = time.time() + 5
+            while rw.radar_layer.refresh_lock.locked() and time.time() < deadline:
+                time.sleep(0.01)
+            again = self.client.get("/wx/radar", params=params, headers={"If-None-Match": response.headers["etag"]})
+        self.assertEqual(again.status_code, 200)
+        self.assertIn("20261129-231000", again.headers["etag"])
 
     def test_radar_download_path(self):
         packed = np.full((40, 60), 9990 + 200, dtype=np.uint16)

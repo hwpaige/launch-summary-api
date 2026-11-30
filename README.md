@@ -572,4 +572,5 @@ Compact numerical weather for the app's own overlays. NOAA publishes each field 
 
 *   `GET /wx/radar?lat=&lon=&span=10&step=1`: MRMS base reflectivity, 0.01 degree, about every 2 minutes. `span` is the box in degrees (2 to 20). 404 outside the mosaic.
 *   `GET /wx/field/{name}?lat=&lon=&span=10`: `shear` (HRRR 1 hour forecast, 0-6 km, knots), `gust` and `cloud` (RTMA Rapid Update analysis every 15 minutes, knots and percent). Values stay on NOAA's Lambert grid, described in the headers, with the first row at the southern edge; `X-Wx-I0` and `X-Wx-J0` place a cropped piece in the whole grid. Without `lat` and `lon` the whole grid is sent.
+*   `X-Wx-Refreshing: 1` means a newer frame was being fetched when the answer was sent; asking again a few seconds later with `If-None-Match` gets it, or a 304.
 *   503 means NOAA could not be read or the data is too old; the app then reads NOAA directly.
