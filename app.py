@@ -23,6 +23,9 @@ import pytz
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed, wait as wait_for_futures
 from dotenv import load_dotenv
 
+import launch_hazards
+import trajectory_model as tm
+
 load_dotenv()  # Load environment variables from .env if present
 
 GROK_MODEL = "grok-4-1-fast-reasoning"
@@ -1472,7 +1475,7 @@ logger = Logger()
 _TRAJECTORY_DATA_CACHE = None
 TRAJECTORY_CACHE_FILE = "trajectory_cache.json"
 # Bump when the trajectory model changes; older entries are dropped on load.
-TRAJECTORY_CACHE_VERSION = 'v263-along-track'
+TRAJECTORY_CACHE_VERSION = 'v264-azimuth'
 # One small Redis key per trajectory, with a TTL. The previous design kept every
 # trajectory ever computed in one ever-growing, never-expiring blob
 # (``trajectory_cache_v2``), which filled the 25 MB Heroku Redis.
@@ -1657,99 +1660,11 @@ _EARTH_SIDEREAL_DAY_S = 86164.1    # sidereal rotation period, s
 _EARTH_CIRCUMFERENCE_KM = 2 * math.pi * _EARTH_RADIUS_KM
 
 
-def _compute_sso_inclination_deg(altitude_km: float) -> float:
-    """Return the Sun-synchronous inclination for a circular orbit at altitude_km.
-
-    Derived from the J2-driven RAAN drift condition:
-      dΩ/dt = -(3/2) * J2 * (R_E/a)² * n * cos(i) = n_sun
-    Solving for i:
-      cos(i) = -n_sun / [(3/2) * J2 * (R_E/a)² * n]
-
-    Valid range is roughly 200–2000 km.  Outside this range the cosine saturates
-    at ±1 and a warning is logged.
-    """
-    a_m = (_EARTH_RADIUS_KM + altitude_km) * 1e3          # semi-major axis, m
-    R_E_m = _EARTH_RADIUS_KM * 1e3
-    GM_m3 = _GM_KM3_S2 * 1e9                               # m³/s²
-    n = math.sqrt(GM_m3 / a_m ** 3)                        # mean motion, rad/s
-    cos_i_raw = -_N_SUN_RAD_S / (1.5 * _J2 * (R_E_m / a_m) ** 2 * n)
-    if not (-1.0 <= cos_i_raw <= 1.0):
-        logger.warning(
-            f"SSO inclination: altitude {altitude_km} km is outside the valid SSO range "
-            f"(cos i = {cos_i_raw:.4f} clamped to [-1, 1])"
-        )
-    cos_i = max(-1.0, min(1.0, cos_i_raw))
-    return math.degrees(math.acos(cos_i))
-
-
-def compute_orbital_period_min(orbit_label: str) -> float:
-    """Return orbital period in minutes using Kepler's third law.
-
-    Altitude assumptions per orbit family:
-      Suborbital  – 20 min arc (not a closed orbit)
-      LEO         – 400 km  (~92.6 min)
-      ISS         – 420 km  (~92.7 min)
-      SSO / Polar – 550 km  (~95.6 min)
-      MEO (GPS)   – 20 200 km (~717.9 min)
-      GTO         – a = (perigee_r + apogee_r)/2, perigee 185 km, apogee 35 786 km (~630.8 min)
-      GEO         – 35 786 km (1 436 min, one sidereal day)
-    """
-    label = (orbit_label or '').lower()
-    R_E = _EARTH_RADIUS_KM
-
-    if 'suborbital' in label:
-        return 20.0
-    if (('geo' in label and 'stationary' in label)
-            or 'geosynchronous' in label
-            or label.strip() == 'geo'):
-        alt_km = 35786.0
-    elif 'gto' in label or 'geosynchronous transfer' in label:
-        # Semi-major axis of GTO from the average of perigee and apogee radii
-        alt_km = ((R_E + 185.0) + (R_E + 35786.0)) / 2.0 - R_E
-    elif 'meo' in label or 'medium earth' in label:
-        alt_km = 20200.0                   # GPS altitude
-    elif 'sso' in label or 'sun-synchronous' in label:
-        alt_km = 550.0
-    elif 'polar' in label:
-        alt_km = 600.0
-    elif 'iss' in label or 'space station' in label:
-        alt_km = 420.0
-    else:
-        alt_km = 400.0                     # generic LEO
-
-    a_km = R_E + alt_km
-    T_sec = 2.0 * math.pi * math.sqrt(a_km ** 3 / _GM_KM3_S2)
-    return T_sec / 60.0
-
-
-def compute_orbit_radius(orbit_label: str) -> float:
-    """Return normalized orbital radius (Earth radii = 1.0 at surface).
-
-    Values are physically derived from (R_E + altitude) / R_E.
-    GEO and MEO are capped at visually meaningful display limits so they
-    remain on-screen in the globe renderer.
-    """
-    label = (orbit_label or '').lower()
-    R_E = _EARTH_RADIUS_KM
-
-    if (('geo' in label and 'stationary' in label)
-            or 'geosynchronous' in label
-            or label.strip() == 'geo'):
-        return min(2.0, (R_E + 35786.0) / R_E)    # physically ~6.62 → capped
-    if 'gto' in label or 'geosynchronous transfer' in label:
-        return 1.15                                 # representative apogee height
-    if 'meo' in label or 'medium earth' in label:
-        return 1.25                                 # GPS (physical 4.17 → scaled)
-    if 'sso' in label or 'sun-synchronous' in label:
-        return round((R_E + 550.0) / R_E, 4)       # ≈ 1.0863
-    if 'polar' in label:
-        return round((R_E + 600.0) / R_E, 4)       # ≈ 1.0942
-    if 'iss' in label or 'space station' in label:
-        return round((R_E + 420.0) / R_E, 4)       # ≈ 1.0659
-    if 'suborbital' in label:
-        return round((R_E + 100.0) / R_E, 4)       # Kármán line ≈ 1.0157
-    # Generic LEO (~400 km, Starlink / Falcon 9 standard shell)
-    return round((R_E + 400.0) / R_E, 4)           # ≈ 1.0628
+# Orbit-family helpers live in trajectory_model so the dashboard's copy of
+# that file draws the same orbits.
+_compute_sso_inclination_deg = tm.sso_inclination_deg
+compute_orbital_period_min = tm.orbital_period_min
+compute_orbit_radius = tm.orbit_radius
 
 
 def _ang_dist_deg(p1, p2):
@@ -1774,60 +1689,6 @@ def get_destination_point(lat, lon, distance_km, bearing_deg):
     lon2 = lon1 + math.atan2(math.sin(brng) * math.sin(distance_km / R) * math.cos(lat1),
                              math.cos(distance_km / R) - math.sin(lat1) * math.sin(lat2))
     return {'lat': math.degrees(lat2), 'lon': (math.degrees(lon2) + 180) % 360 - 180}
-
-
-def generate_ground_track(start_point, inclination_deg, num_points=2000, descending=False, duration_min=90):
-    """Generate a ground track accounting for Earth's rotation."""
-    lat0 = float(start_point['lat']);
-    lon0 = float(start_point['lon'])
-    eff_i_deg = max(0.1, min(179.9, abs(inclination_deg)))
-    i_rad = math.radians(eff_i_deg)
-    lat0_rad = math.radians(lat0);
-    lon0_rad = math.radians(lon0)
-
-    x0 = math.cos(lat0_rad) * math.cos(lon0_rad)
-    y0 = math.cos(lat0_rad) * math.sin(lon0_rad)
-    z0 = math.sin(lat0_rad)
-
-    sin_i = math.sin(i_rad)
-    u0 = math.asin(max(-1.0, min(1.0, z0 / (sin_i or 1e-6))))
-    if descending:
-        u0 = math.pi - u0
-
-    Omega = math.atan2(y0, x0) - math.atan2(math.sin(u0) * math.cos(i_rad), math.cos(u0))
-
-    cosO = math.cos(Omega);
-    sinO = math.sin(Omega)
-    cosi = math.cos(i_rad);
-    sili = math.sin(i_rad)
-
-    points = []
-    omega_e = 2 * math.pi / _EARTH_SIDEREAL_DAY_S   # sidereal rotation rate, rad/s
-    period_sec = duration_min * 60
-
-    for k in range(num_points):
-        t_frac = k / (num_points - 1)
-        t_sec = t_frac * period_sec
-        u = u0 + (2.0 * math.pi * t_frac)
-
-        cu = math.cos(u);
-        su = math.sin(u)
-        xo = cu
-        yo = su * cosi
-        zo = su * sili
-
-        x_i = cosO * xo - sinO * yo
-        y_i = sinO * xo + cosO * yo
-        z_i = zo
-
-        lon_i = math.atan2(y_i, x_i)
-        lon_fixed = lon_i - omega_e * t_sec
-
-        lat = math.degrees(math.atan2(z_i, math.hypot(x_i, y_i)))
-        lon = (math.degrees(lon_fixed) + 180) % 360 - 180
-
-        points.append({'lat': lat, 'lon': lon})
-    return points
 
 
 # Surveyed Launch Library coordinates for Starbase OLP-2 (Boca Chica).
@@ -2016,28 +1877,10 @@ def _coords_far(point, expected):
     return dlat > _SITE_MISMATCH_DEG or dlon > _SITE_MISMATCH_DEG
 
 
-# NASA Crew-N, CRS, and Cargo Dragon fly to the ISS. The inclination is the
-# station's, not a guessed Starlink shell. "crew-\d+" is the NASA crew rotation
-# name; private flights (Axiom, Polaris, Fram2) are not named that way.
-_ISS_MISSION_RE = re.compile(
-    r"\b(?:iss|crs-\d+|crew-\d+)\b|international space station|\bspace station\b|\bcargo dragon\b",
-    re.IGNORECASE,
-)
-_EXPLICIT_INCL_RE = re.compile(
-    r"(?:inclination(?:\s+of)?|inclined\s+to)\s*(\d{1,3}(?:\.\d+)?)\s*(?:°|deg(?:ree)?s?)"
-    r"|(\d{1,3}(?:\.\d+)?)\s*(?:°|deg(?:ree)?s?)\s+inclination",
-    re.IGNORECASE,
-)
 # Droneship downranges in Launch Library are hundreds of kilometres.
 # Sub-30 km figures are the landing pad's offset from the launch pad, not how
 # far the booster flew.
-_ASDS_DOWNRANGE_MIN_KM = 30.0
-# Linear ramp from rest to circular velocity. Mean speed is half of circular,
-# so the ascent ground arc is half of an already-orbital coast of the same
-# duration. This is a shape model, not a telemetry replay.
-_ASCENT_MEAN_SPEED_FRACTION = 0.5
-# Public Falcon 9 staging callout. Distance along the ramp scales with time squared.
-_MECO_TIME_MIN = 2.5
+_ASDS_DOWNRANGE_MIN_KM = tm.ASDS_DOWNRANGE_MIN_KM
 _BOOSTER_TRACK_KINDS = (None, "along_track_return", "along_track_downrange")
 
 
@@ -2056,21 +1899,6 @@ def _mission_blob(launch, orbit_label=""):
     if isinstance(orbit_label, str) and orbit_label.strip():
         parts.append(orbit_label)
     return " ".join(parts)
-
-
-def _explicit_inclination_deg(text):
-    """Inclination only when the source text states one. No shell guesses."""
-    match = _EXPLICIT_INCL_RE.search(text or "")
-    if not match:
-        return None
-    raw = match.group(1) or match.group(2)
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if 0.0 <= value <= 180.0:
-        return value
-    return None
 
 
 def _select_stage_landing(launcher_stage):
@@ -2155,47 +1983,17 @@ def _polyline_length_km(path):
     return total
 
 
-def _point_at_path_distance(path, distance_km):
-    """Lat/lon at a distance along path, measured from the first point."""
-    if not path:
+def _parse_launch_net(value):
+    """Launch NET as an aware UTC datetime, or None."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
         return None
-    if distance_km <= 0:
-        return {"lat": float(path[0]["lat"]), "lon": float(path[0]["lon"])}
-    travelled = 0.0
-    prev = path[0]
-    for point in path[1:]:
-        step = _distance_km(prev, point)
-        if travelled + step >= distance_km and step > 1e-9:
-            frac = (distance_km - travelled) / step
-            return {
-                "lat": prev["lat"] + frac * (point["lat"] - prev["lat"]),
-                "lon": prev["lon"] + frac * (point["lon"] - prev["lon"]),
-            }
-        travelled += step
-        prev = point
-    return {"lat": float(path[-1]["lat"]), "lon": float(path[-1]["lon"])}
-
-
-def _sample_path_span(path, start_km, end_km, samples=48):
-    """Samples of the ground track between two distances. Either direction."""
-    if not path or abs(end_km - start_km) < 1.0:
-        return []
-    span = end_km - start_km
-    points = []
-    last = max(1, samples - 1)
-    for i in range(samples):
-        dist = start_km + span * (i / last)
-        point = _point_at_path_distance(path, max(0.0, dist))
-        if point:
-            points.append(point)
-    return points
-
-
-def _stamp_linear_radius(points, r0, r1):
-    last = max(1, len(points) - 1)
-    for i, point in enumerate(points):
-        point["r"] = r0 + (r1 - r0) * (i / last)
-    return points
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def get_launch_trajectory_data(upcoming_launches, previous_launches=None):
@@ -2251,108 +2049,51 @@ def get_launch_trajectory_data(upcoming_launches, previous_launches=None):
     if not launch_site:
         return None
 
-    def _normalize_orbit(orbit_label: str, site_name: str) -> str:
-        try:
-            label = (orbit_label or '').lower()
-            # GEO / GTO — evaluate GEO before the shorter 'geo' substring check
-            if (('geo' in label and 'stationary' in label)
-                    or 'geosynchronous' in label
-                    or label.strip() == 'geo'):
-                return 'GEO'
-            if 'gto' in label or 'geosynchronous transfer' in label:
-                return 'GTO'
-            if 'suborbital' in label:
-                return 'Suborbital'
-            if 'meo' in label or 'medium earth' in label:
-                return 'MEO'
-            # SSO and polar before generic LEO
-            if 'sso' in label or 'sun-synchronous' in label:
-                return 'SSO'
-            if 'polar' in label:
-                return 'Polar'
-            if 'iss' in label or 'space station' in label:
-                return 'ISS'
-            if 'leo' in label or 'low earth orbit' in label:
-                # Vandenberg LEO launches are polar/SSO by convention
-                if 'Vandenberg' in site_name:
-                    return 'SSO'
-                return 'LEO'
-            # Vandenberg catch-all → SSO
-            if 'Vandenberg' in site_name:
-                return 'SSO'
-            return 'LEO'
-        except Exception:
-            return 'LEO'
-
-    normalized_orbit = _normalize_orbit(orbit, launch_site.get('name', ''))
-
-    # Resolve an inclination assumption
-    def _resolve_inclination_deg(norm_orbit: str, site_name: str, site_lat: float) -> float:
-        """Inclination from a stated figure or a known station orbit, else the family.
-
-        Starlink shell numbers are not inferred. Launch Library does not publish
-        inclination, and a single shell guess is wrong often enough (Group 15 is
-        ~70°, not 53°) that the ground track would be a fabricated azimuth.
-        """
-        try:
-            text = _mission_blob(next_launch, orbit)
-            explicit = _explicit_inclination_deg(text)
-            if explicit is not None:
-                return explicit
-            if _ISS_MISSION_RE.search(text):
-                return 51.6
-
-            label = (orbit or '').lower()
-            if norm_orbit in ('SSO', 'Polar') or 'sso' in label or 'sun-synchronous' in label:
-                # SSO inclination is altitude-dependent (J2 perturbation theory)
-                # Use 550 km for SSO, 600 km for generic polar
-                alt = 600.0 if norm_orbit == 'Polar' else 550.0
-                return _compute_sso_inclination_deg(alt)
-
-            if norm_orbit == 'MEO':
-                return 55.0   # GPS / MEO standard inclination
-
-            if norm_orbit == 'ISS':
-                return 51.6
-
-            if norm_orbit == 'GEO':
-                # Direct-to-GEO inclination target is 0°; GTO transfers aim near 0°
-                return 0.0
-
-            if norm_orbit == 'GTO':
-                # Minimum-energy GTO: launch due east → inclination ≈ site latitude.
-                # Subtract a small correction (~0.5°) for typical azimuth biasing.
-                return max(18.0, min(35.0, abs(site_lat) - 0.5))
-
-            if norm_orbit == 'Suborbital':
-                return max(10.0, min(45.0, abs(site_lat)))
-
-            # ── Generic LEO ───────────────────────────────────────────────────
-            # Minimum inclination = |site_lat|; add small gravity-turn offset
-            base = abs(site_lat)
-            return max(28.0, min(60.0, base + 0.5))
-
-        except Exception:
-            pass
-        return 30.0
-
-    assumed_incl = _resolve_inclination_deg(
-        normalized_orbit,
-        launch_site.get('name', ''),
-        launch_site.get('lat', 0.0)
+    # Azimuth, most trusted first: hazard areas the range has published for
+    # this launch, an inclination stated in the launch text, the public shell
+    # or programme the payload belongs to, then the orbit family.
+    name_text = " ".join(
+        str(next_launch.get(key) or "") for key in ("mission", "name")
     )
-
-    ORBIT_CACHE_VERSION = TRAJECTORY_CACHE_VERSION
     landing_type = next_launch.get('landing_type')
     landing_loc = next_launch.get('landing_location')
     landing_lat, landing_lon, landing_downrange_km = _landing_numbers(next_launch)
+    net_dt = _parse_launch_net(next_launch.get('net'))
+    notices = None
+    if net_dt is not None:
+        try:
+            notices = launch_hazards.notices(background=_background_enabled)
+        except Exception as e:
+            logger.warning(f"Hazard notices unavailable: {e}")
+    plan = tm.flight_plan(
+        launch_site,
+        name_text=name_text,
+        full_text=_mission_blob(next_launch, orbit),
+        orbit_label=orbit,
+        rocket_text=str(next_launch.get('rocket') or ''),
+        landing_type=landing_type,
+        net=net_dt,
+        notices=notices,
+    )
+    normalized_orbit = plan['family']
+    azimuth = plan['azimuth_deg']
+    inclination_source = plan['source']
+    vehicle_key = plan['vehicle_key']
+    assumed_incl = plan['target_inclination_deg']
+    if plan['hazard']:
+        logger.info(
+            f"Launch azimuth {azimuth:.1f}° from {plan['hazard']['areas']} published hazard "
+            f"areas (rms {plan['hazard']['rms_km']:.0f} km) for {mission_name}"
+        )
+
+    ORBIT_CACHE_VERSION = TRAJECTORY_CACHE_VERSION
     coord_key = (
         f"{landing_lat:.4f},{landing_lon:.4f}" if landing_lat is not None else "none"
     )
     down_key = "none" if landing_downrange_km is None else f"{landing_downrange_km:.1f}"
     cache_key = (
-        f"{ORBIT_CACHE_VERSION}:{matched_site_key}:{normalized_orbit}:"
-        f"{round(assumed_incl, 1)}:{landing_type}:{landing_loc}:{coord_key}:{down_key}"
+        f"{ORBIT_CACHE_VERSION}:{matched_site_key}:{normalized_orbit}:{vehicle_key}:"
+        f"{azimuth:.1f}:{inclination_source}:{landing_type}:{landing_loc}:{coord_key}:{down_key}"
     )
 
     global _TRAJECTORY_DATA_CACHE
@@ -2388,78 +2129,32 @@ def get_launch_trajectory_data(upcoming_launches, previous_launches=None):
             'landing_downrange_km': cached.get('landing_downrange_km', landing_downrange_km),
             'booster_ground_track': cached.get('booster_ground_track'),
             'inclination_deg': cached.get('inclination_deg', assumed_incl),
+            'inclination_source': cached.get('inclination_source', inclination_source),
+            'launch_azimuth_deg': cached.get('launch_azimuth_deg', azimuth),
         }
 
     traj_cache = _TRAJECTORY_DATA_CACHE
     logger.info(f"Trajectory cache miss for {cache_key}; generating new trajectory")
 
-    # Main generation
-    target_r = compute_orbit_radius(orbit)
-
-    # Polar and SSO orbits from VAFB launch southward (descending pass); all
-    # other sites launch eastward on the ascending pass.
-    is_desc = normalized_orbit in ('SSO', 'Polar') and (
-        'Vandenberg' in launch_site.get('name', '') or 'SLC-4E' in pad
+    # The ascent is a constant-heading leg from the pad to engine cutoff, with
+    # distance and altitude following a Falcon-class burn. The orbit path is
+    # one revolution from the cutoff state with the Earth turning under it, so
+    # its two ends are one ground-track step apart.
+    flight = tm.build_flight(
+        launch_site, azimuth,
+        orbit_r=plan['orbit_r'],
+        period_min=plan['period_min'],
+        orbital=plan['orbital'],
+        vehicle_key=vehicle_key,
     )
+    trajectory = flight['trajectory']
+    orbit_path = flight['orbit_path']
+    achieved_incl = flight['inclination_deg']
 
-    # Orbital period drives both the ground-track duration and ascent fractions.
-    orbital_period_min = compute_orbital_period_min(orbit or normalized_orbit)
-
-    # Generate the Master Path (full one-orbit ground track).
-    # Using the true sidereal orbital period gives accurate Earth-rotation westward
-    # drift between successive ground-track passes.
-    master_path = generate_ground_track(
-        launch_site, assumed_incl,
-        num_points=2000, descending=is_desc,
-        duration_min=orbital_period_min
-    )
-
-    # ── Ascent trajectory fraction ────────────────────────────────────────────
-    # Falcon 9 / Starship reach orbit insertion ~9 min after lift-off for LEO,
-    # ~9 min for GTO (SECO), and slightly longer for SSO/polar missions.
-    # Suborbital missions reach apogee in ~5 min.
-    # Values are representative of historical Falcon 9 telemetry.
-    ASCENT_TIME_MIN = {
-        'GTO': 9.0, 'GEO': 9.0,
-        'SSO': 9.5, 'Polar': 9.5,
-        'LEO': 9.0, 'ISS': 9.0,
-        'MEO': 10.0,
-        'Suborbital': 5.0,
-    }.get(normalized_orbit, 9.0)
-
-    # Fraction of master_path that represents the ascent phase.
-    # Time fraction alone would draw the ascent at orbital speed from liftoff
-    # and stretch a 9-minute burn across half an ocean. Half of that arc is the
-    # ground range of a linear speed ramp. The 20% cap keeps a short-period
-    # orbit from painting the ascent over the whole ring.
-    time_frac = ASCENT_TIME_MIN / max(0.1, orbital_period_min)
-    ground_frac = min(0.20, max(0.012, _ASCENT_MEAN_SPEED_FRACTION * time_frac))
-    traj_len = max(40, int(len(master_path) * ground_frac))
-    trajectory = [p.copy() for p in master_path[:traj_len]]
-
-    # The orbit path is the REMAINING part of the Master Path to avoid overlap
-    if normalized_orbit != 'Suborbital':
-        orbit_path = [p.copy() for p in master_path[traj_len - 1:]]
-    else:
-        orbit_path = []
-
-    # Set radii for the orbit path
-    for p in orbit_path:
-        p['r'] = target_r
-
-    # Add radii to main trajectory (ascent altitude profile).
-    # Exponent 0.4 approximates a real gravity-turn: very steep initial vertical
-    # climb (first ~10 s) then a flattening pitch-over toward horizontal.
-    # Lower values (< 0.5) give a sharper initial knee, higher values are more
-    # gradual; 0.4 best matches Falcon 9 altitude-vs-time telemetry.
-    for i, p in enumerate(trajectory):
-        progress = i / max(1, len(trajectory) - 1)
-        p['r'] = 1.0 + (target_r - 1.0) * (progress ** 0.4)
-
-    # Booster polyline is a piece of the same ground track as the ascent.
-    # RTLS comes back along that track from staging to the published landing
-    # coordinate. ASDS continues along it from staging to the published
-    # downrange. No side bulge, and no pad-to-pad stub in place of the flight.
+    # Booster polyline lies on the same ground line as the ascent. RTLS
+    # carries on a short way past staging, then comes back to the published
+    # landing coordinate. ASDS continues to the published downrange. Both
+    # follow a ballistic arc. No side bulge, and no pad-to-pad stub.
     landing_site = None
     if landing_lat is not None:
         landing_site = {
@@ -2471,45 +2166,13 @@ def get_launch_trajectory_data(upcoming_launches, previous_launches=None):
     booster_ground_track = None
     sep_idx = None
     try:
-        ascent_km = _polyline_length_km(trajectory)
-        meco_frac = (_MECO_TIME_MIN / max(0.1, ASCENT_TIME_MIN)) ** 2
-        meco_km = ascent_km * meco_frac
-        meco_r = 1.0 + (target_r - 1.0) * (min(1.0, meco_frac) ** 0.4)
-        ltype = (landing_type or '').lower()
-        rtls = ('return to launch site' in ltype) or ltype.strip() == 'rtls'
-        expended = 'expend' in ltype
-        ocean = ('ocean' in ltype) or ('splash' in ltype)
-        published_far = (
-            landing_downrange_km is not None
-            and landing_downrange_km >= _ASDS_DOWNRANGE_MIN_KM
+        booster_trajectory, booster_ground_track = tm.booster_for(
+            flight, plan, landing_type,
+            landing_site=landing_site, downrange_km=landing_downrange_km,
         )
-        if expended or (ocean and not published_far):
-            logger.info("No published booster ground range; omitting booster track")
-        elif published_far and not rtls:
-            leg = _sample_path_span(master_path, meco_km, landing_downrange_km)
-            if len(leg) >= 2:
-                _stamp_linear_radius(leg, meco_r, 1.0)
-                booster_trajectory = leg
-                booster_ground_track = 'along_track_downrange'
-                sep_idx = 0
-                logger.info(
-                    f"Booster leg follows the ascent track from {meco_km:.0f} km "
-                    f"to published downrange {landing_downrange_km:.0f} km"
-                )
-        elif rtls or landing_site is not None:
-            leg = _sample_path_span(master_path, meco_km, 0.0)
-            if len(leg) >= 2:
-                _stamp_linear_radius(leg, meco_r, 1.0)
-                if landing_site is not None:
-                    leg[-1]['lat'] = landing_site['lat']
-                    leg[-1]['lon'] = landing_site['lon']
-                    leg[-1]['r'] = 1.0
-                booster_trajectory = leg
-                booster_ground_track = 'along_track_return'
-                sep_idx = 0
-                logger.info(
-                    f"Booster return follows the ascent track back from {meco_km:.0f} km"
-                )
+        if booster_trajectory:
+            sep_idx = 0
+            logger.info(f"Booster leg {booster_ground_track} from {flight['meco_km']:.0f} km downrange")
         else:
             logger.info("No published booster ground range; omitting booster track")
     except Exception as e:
@@ -2532,7 +2195,9 @@ def get_launch_trajectory_data(upcoming_launches, previous_launches=None):
         'landing_location': next_launch.get('landing_location'),
         'landing_site': landing_site,
         'landing_downrange_km': landing_downrange_km,
-        'inclination_deg': assumed_incl,
+        'inclination_deg': achieved_incl,
+        'inclination_source': inclination_source,
+        'launch_azimuth_deg': azimuth,
     }
 
     # Persist to cache
@@ -2544,13 +2209,15 @@ def get_launch_trajectory_data(upcoming_launches, previous_launches=None):
             'sep_idx': sep_idx,
             'orbit_path': orbit_path,
             'orbit': normalized_orbit,
-            'inclination_deg': assumed_incl,
+            'inclination_deg': achieved_incl,
+            'inclination_source': inclination_source,
+            'launch_azimuth_deg': azimuth,
             'landing_type': landing_type,
             'landing_location': next_launch.get('landing_location'),
             'landing_site': landing_site,
             'landing_downrange_km': landing_downrange_km,
             'booster_ground_track': booster_ground_track,
-            'model': 'v15-along-track'
+            'model': tm.MODEL_VERSION
         }
         pruned = _prune_trajectory_cache(traj_cache, version=ORBIT_CACHE_VERSION)
         for stale_key in [k for k in list(traj_cache) if k not in pruned]:
