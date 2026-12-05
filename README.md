@@ -53,8 +53,10 @@ This is the production cutover: default `/launches` drops the ~19MB raw LL blobs
     *   `mission`: (string) Same as `name` (dashboard fast-path field).
     *   `net`, `date`, `time`, `status`, `rocket`, `orbit`, `pad`
     *   `video_url`, `x_video_url`
-    *   `trajectory_data`: (object, optional) Modeled ground track for the next launch. Ascent follows the pad and an inclination (51.6° for ISS crew/cargo, otherwise the orbit family, or a figure stated in the mission text). It is not a Flight Club or webcast telemetry path.
-        *   `trajectory`: (array) Ascent ground track. Same azimuth as the orbit, shortened to the ground range of a linear speed ramp from rest to circular velocity (about half an orbital-rate coast).
+    *   `trajectory_data`: (object, optional) Modeled ground track for the next launch (`trajectory_model.py`). The launch azimuth comes, most trusted first, from NGA maritime hazard areas published for this launch, an inclination stated in the mission text, the public shell or programme of the payload (Starlink group, ISS, OneWeb, ...), a prior for a classified series from Vandenberg, then the orbit family. It is not a Flight Club or webcast telemetry path.
+        *   `trajectory`: (array) Ascent from the pad to second-engine cutoff: a constant Earth-fixed heading, with distance and altitude following a Falcon-class burn (staging near T+2:30, cutoff near T+8:40, about 1,600 km downrange).
+        *   `inclination_source`: (string) Where the azimuth came from: `hazard_areas`, `stated`, `programme`, `station`, `programme_prior` or `orbit_family`.
+        *   `launch_azimuth_deg`: (number) Earth-fixed launch heading, degrees clockwise from north.
         *   `orbit_path`: (array) List of `{lat, lon, r}` points for the rest of one modeled orbit.
         *   `booster_trajectory`: (array) A piece of that same ground track. RTLS runs from staging back to the published landing coordinate. A droneship runs from staging out to the published downrange. Ocean splashdowns with no downrange are omitted. This is not a pad-to-pad marker and not a telemetry replay.
         *   `booster_ground_track`: (string or null) `along_track_return`, `along_track_downrange`, or null.

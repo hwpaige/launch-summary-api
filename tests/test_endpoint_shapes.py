@@ -18,6 +18,8 @@ TRAJECTORY_BODY = {
     "trajectory",
     "booster_trajectory",
     "booster_ground_track",
+    "inclination_source",
+    "launch_azimuth_deg",
     "sep_idx",
     "orbit_path",
     "orbit",
