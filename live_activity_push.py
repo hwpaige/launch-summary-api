@@ -1098,12 +1098,13 @@ def _app():
 class _RedisHashStore:
     """One hash field per activity: a change touches that activity only."""
 
-    def __init__(self, client):
+    def __init__(self, client, key: str = HASH_KEY):
         self._client = client
+        self._key = key
 
     def all(self) -> dict:
         records = {}
-        for activity_id, blob in (self._client.hgetall(HASH_KEY) or {}).items():
+        for activity_id, blob in (self._client.hgetall(self._key) or {}).items():
             try:
                 record = json.loads(blob)
             except (TypeError, ValueError):
@@ -1113,7 +1114,7 @@ class _RedisHashStore:
         return records
 
     def get(self, activity_id: str) -> Optional[dict]:
-        blob = self._client.hget(HASH_KEY, activity_id)
+        blob = self._client.hget(self._key, activity_id)
         if not blob:
             return None
         try:
@@ -1123,10 +1124,10 @@ class _RedisHashStore:
         return record if isinstance(record, dict) else None
 
     def put(self, activity_id: str, record: dict) -> None:
-        self._client.hset(HASH_KEY, activity_id, json.dumps(record))
+        self._client.hset(self._key, activity_id, json.dumps(record))
 
     def delete(self, activity_id: str) -> bool:
-        return bool(self._client.hdel(HASH_KEY, activity_id))
+        return bool(self._client.hdel(self._key, activity_id))
 
 
 class SqlTokenStore:
@@ -1138,9 +1139,10 @@ class SqlTokenStore:
     One connection, reopened after any error.
     """
 
-    def __init__(self, connect: Callable, placeholder: str = "%s"):
+    def __init__(self, connect: Callable, placeholder: str = "%s", table: str = SQL_TABLE):
         self._connect = connect
         self._placeholder = placeholder
+        self._table = table
         self._lock = threading.Lock()
         self._connection = None
 
@@ -1153,7 +1155,7 @@ class SqlTokenStore:
                         self._connection = self._connect()
                         cursor = self._connection.cursor()
                         cursor.execute(
-                            f"CREATE TABLE IF NOT EXISTS {SQL_TABLE} ("
+                            f"CREATE TABLE IF NOT EXISTS {self._table} ("
                             "activity_id TEXT PRIMARY KEY, "
                             "record TEXT NOT NULL, "
                             "updated_at DOUBLE PRECISION NOT NULL)"
@@ -1176,7 +1178,7 @@ class SqlTokenStore:
 
     def all(self) -> dict:
         records = {}
-        for activity_id, blob in self._run(f"SELECT activity_id, record FROM {SQL_TABLE}", fetch=True):
+        for activity_id, blob in self._run(f"SELECT activity_id, record FROM {self._table}", fetch=True):
             try:
                 record = json.loads(blob)
             except (TypeError, ValueError):
@@ -1187,7 +1189,7 @@ class SqlTokenStore:
 
     def get(self, activity_id: str) -> Optional[dict]:
         rows = self._run(
-            f"SELECT record FROM {SQL_TABLE} WHERE activity_id = ?", (activity_id,), fetch=True
+            f"SELECT record FROM {self._table} WHERE activity_id = ?", (activity_id,), fetch=True
         )
         if not rows:
             return None
@@ -1199,13 +1201,13 @@ class SqlTokenStore:
 
     def put(self, activity_id: str, record: dict) -> None:
         self._run(
-            f"INSERT INTO {SQL_TABLE} (activity_id, record, updated_at) VALUES (?, ?, ?) "
+            f"INSERT INTO {self._table} (activity_id, record, updated_at) VALUES (?, ?, ?) "
             "ON CONFLICT (activity_id) DO UPDATE SET record = excluded.record, updated_at = excluded.updated_at",
             (activity_id, json.dumps(record), float(record.get("updated_at") or time.time())),
         )
 
     def delete(self, activity_id: str) -> bool:
-        return bool(self._run(f"DELETE FROM {SQL_TABLE} WHERE activity_id = ?", (activity_id,)))
+        return bool(self._run(f"DELETE FROM {self._table} WHERE activity_id = ?", (activity_id,)))
 
 
 _sql_store: Optional[SqlTokenStore] = None
