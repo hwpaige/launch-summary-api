@@ -167,8 +167,8 @@ def change_payload(launch: dict, net_unix: float, shift: float, tz: Optional[str
     body = f"New liftoff time: {local}." if local else "Open Launch Buddy for the new liftoff time."
     return {
         "aps": {
+            # No sound: the app files this with its scrub and hold alerts, which are silent.
             "alert": {"title": f"{mission} {direction} {_span(abs(shift))}", "body": body},
-            "sound": "default",
             "thread-id": launch_id,
             "interruption-level": "active",
             "content-available": 1,
