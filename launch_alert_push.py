@@ -37,6 +37,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 import live_activity_push as base
+import t0_accuracy
 
 # event -> (seconds before NET, seconds the alert stays due)
 EVENTS = {
@@ -315,6 +316,7 @@ def tick(
                 devices.pop(token, None)
                 delete_device(token)
         sent += delivered
+        t0_accuracy.record_push(event, launch, due, len(tokens), delivered, moment.timestamp())
         print(f"Launch alert {event} for {launch.get('id')}: {delivered} of {len(tokens)} sent")
     return {"push": "enabled", "sent": sent}
 
