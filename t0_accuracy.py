@@ -394,7 +394,8 @@ def _match(their: dict, candidates: list) -> Optional[dict]:
 def _numbers(name: str) -> set:
     """Mission numbers in a name ("12-5", "33"), without the rocket's own ("9", "5")."""
     text = re.sub(r"falcon\s*(9|heavy)|block\s*\d+", " ", str(name).lower())
-    return set(re.findall(r"\d+(?:-\d+)?", text))
+    # "LF-04" and "LF-4" are the same flight.
+    return {re.sub(r"\b0+(?=\d)", "", found) for found in re.findall(r"\d+(?:-\d+)?", text)}
 
 
 def _note_second(ok: bool, detail: str, launches: int) -> None:

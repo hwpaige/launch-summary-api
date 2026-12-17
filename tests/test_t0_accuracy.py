@@ -1,3 +1,5 @@
+import json
+import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -92,6 +94,31 @@ class T0AccuracyTests(unittest.TestCase):
         row = acc.report(now=START + 120)["launches"][0]
         self.assertEqual(row["second_source_id"], "5")
         self.assertEqual(row["second_times"][0]["field"], "win_open")
+
+    def test_the_feed_as_it_was_served_is_read(self):
+        # Saved from the live feed on 2026-12-17 (fields this module does not read removed).
+        path = os.path.join(os.path.dirname(__file__), "fixtures", "rocketlaunch_live_next5_2026-12-17.json")
+        with open(path) as handle:
+            rows = json.load(handle)["result"]
+        parsed = [acc._parse_second_row(row) for row in rows]
+        self.assertEqual([p and (p["id"], p["field"]) for p in parsed],
+                         [None, None, ("6358", "t0"), ("6251", "win_open"), ("6233", "t0")])
+        self.assertEqual(acc._iso(parsed[2]["t0"]), "2026-12-19T08:53:00Z")
+
+        now = datetime(2026, 12, 17, 5, 40, tzinfo=timezone.utc).timestamp()
+        ours = {"previous": [], "upcoming": [
+            _ours(datetime(2026, 12, 17, 6, 19, 16, tzinfo=timezone.utc), launch_id="ussf",
+                  mission="Falcon 9 Block 5 | USSF-491")["upcoming"][0],
+            _ours(datetime(2026, 12, 19, 8, 53, tzinfo=timezone.utc), launch_id="leo",
+                  mission="Falcon 9 Block 5 | Amazon Leo (LF-4)")["upcoming"][0],
+            _ours(datetime(2026, 12, 19, 16, 35, tzinfo=timezone.utc), launch_id="starlink",
+                  mission="Falcon 9 Block 5 | Starlink Group 15-21")["upcoming"][0],
+            _ours(datetime(2026, 12, 20, 21, 0, tzinfo=timezone.utc), launch_id="ship",
+                  mission="Starship | Flight 16")["upcoming"][0],
+        ]}
+        acc.tick(now=now, payload=ours, fetch_second=lambda: rows)
+        paired = {row["launch_id"]: row["second_source_id"] for row in acc.report(now=now + 5)["launches"]}
+        self.assertEqual(paired, {"ussf": None, "leo": "6358", "starlink": "6251", "ship": "6233"})
 
     def test_far_and_undated_launches_are_not_followed(self):
         acc.observe_ours(_ours(NET + timedelta(days=20)), START)
