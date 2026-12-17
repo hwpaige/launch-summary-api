@@ -1185,10 +1185,67 @@ def _is_current_or_next_launch(launch_id):
     return str(launch_id) in _current_next_launch_ids()
 
 
+# What a fresh single-launch read may change on that launch's list row between two list
+# refreshes. The list is what widgets, the watch and background fetches read, and it
+# was up to ten minutes behind a NET or status change this server already held.
+HOT_LIST_FIELDS = (
+    "date", "time", "net", "status", "status_id", "window_start", "window_end",
+    "probability", "holdreason", "failreason", "net_precision", "net_precision_id",
+    "weather_concerns",
+)
+FINISHED_STATUS_IDS = (3, 4, 7)
+
+
+def _apply_hot_raw_to_list(launch_id, raw):
+    """Copy a fresh record's NET and status onto its upcoming list row. True when it changed.
+
+    A finished launch is left to the list refresh, which moves it to `previous`. The
+    list is replaced with a new object and a new `last_updated`, so the prebuilt
+    `/launches_slim` body and its ETag change with it.
+    """
+    if not isinstance(raw, dict) or str(raw.get("id")) != str(launch_id):
+        return False
+    if not raw.get("net") or not isinstance(raw.get("status"), dict):
+        return False
+    try:
+        parsed = parse_launch_data(raw, is_detailed=True)
+    except Exception as exc:
+        print(f"Hot record for {launch_id} not applied to the list: {exc}")
+        return False
+    if not parsed.get("net") or parsed.get("status_id") in FINISHED_STATUS_IDS:
+        return False
+    data = get_cached_data(LAUNCHES_CACHE_KEY) or _launches_mem["data"]
+    if not isinstance(data, dict):
+        return False
+    upcoming = list(data.get("upcoming") or [])
+    for idx, row in enumerate(upcoming):
+        if not isinstance(row, dict) or str(row.get("id")) != str(launch_id):
+            continue
+        changes = {
+            field: parsed.get(field) for field in HOT_LIST_FIELDS
+            if parsed.get(field) != row.get(field)
+        }
+        if not changes:
+            return False
+        upcoming[idx] = {**row, **changes}
+        result = {**data, "upcoming": upcoming, "last_updated": _utc_isoformat()}
+        if "net" in changes:
+            attach_notify_copy(result)
+        set_cached_data(LAUNCHES_CACHE_KEY, result)
+        _remember_launches(result)
+        print(f"List row {launch_id} updated from its single-launch read: {sorted(changes)}")
+        return True
+    return False
+
+
 def _fetch_and_store_hot_raw(launch_id):
     details = fetch_launch_details(launch_id)
     if details:
         _write_hot_raw(launch_id, details)
+        try:
+            _apply_hot_raw_to_list(launch_id, details)
+        except Exception as exc:
+            print(f"Hot record for {launch_id} not applied to the list: {exc}")
         return details
     stale = _get_raw_launch(launch_id)
     if stale:
@@ -1196,6 +1253,34 @@ def _fetch_and_store_hot_raw(launch_id):
         _write_hot_raw(launch_id, stale)
         return stale
     return None
+
+
+# The next launch is read from Launch Library on the hot TTL from this long before its
+# NET, whether or not an app is open and asking. Without it the list, the push alerts
+# and the widgets only saw a slip at the next ten-minute list refresh. About 20 reads
+# an hour, inside LL_SINGLE_LAUNCH_BUDGET_PER_HOUR. 0 turns it off.
+HOT_SELF_POLL_LEAD_SEC = int(os.getenv("HOT_SELF_POLL_LEAD_SEC", str(24 * 3600)))
+
+
+def poll_next_launch_hot(now=None):
+    """Refresh the next launch's record when its NET is near. Returns its id, else None."""
+    if HOT_SELF_POLL_LEAD_SEC <= 0:
+        return None
+    data = _load_launch_payload(force=False)
+    upcoming = [l for l in (data.get("upcoming") or []) if isinstance(l, dict)]
+    next_l = get_next_launch_info(upcoming, pytz.UTC) if upcoming else None
+    if not next_l or not next_l.get("id"):
+        return None
+    net = _parse_net_dt(next_l.get("net"))
+    if net is None:
+        return None
+    now = time.time() if now is None else now
+    # A NET already passed is the in-window launch `get_next_launch_info` still returns.
+    if net.timestamp() - now > HOT_SELF_POLL_LEAD_SEC:
+        return None
+    launch_id = str(next_l["id"])
+    _refresh_hot_launch_raw(launch_id)
+    return launch_id
 
 
 def _refresh_hot_launch_raw(launch_id):
@@ -8366,6 +8451,12 @@ def start_background_worker():
                 if now - last_run["launches"] >= 600:
                     refresh_launches_internal()
                     last_run["launches"] = now
+
+                # Next launch inside 24h: one read per hot TTL (a cache hit otherwise).
+                try:
+                    poll_next_launch_hot()
+                except Exception as e:
+                    print(f"Next-launch poll error: {e}")
 
                 # Weather (every 2m for higher frequency wind updates)
                 if now - last_run["weather"] >= 120:
