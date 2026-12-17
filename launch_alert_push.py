@@ -197,6 +197,18 @@ def due_event(event: str, launch: Optional[dict], raw: Optional[dict], now: date
     return {"event": event, "net_unix": net.timestamp(), "fire_unix": fire, "expires_unix": fire + grace}
 
 
+def claim_seconds(event: str) -> int:
+    """How long one send blocks a repeat for the same launch and alert.
+
+    Half the lead, so the alert can ring again when a later NET comes round, but
+    never less than the time the alert stays due. T-5m is due for three minutes and
+    half its lead is two and a half: the claim ran out inside the window and every
+    T-5m alert was sent twice, 151 seconds apart.
+    """
+    lead, grace = EVENTS[event]
+    return max(lead // 2, grace + 60)
+
+
 def alert_copy(event: str, launch: dict) -> dict:
     """The text the list already carries for this alert, else a plain line."""
     copies = launch.get("notify_copy")
@@ -308,7 +320,7 @@ def tick(
                     continue
             else:
                 due = due_event(event, launch, None, moment)
-            if not _claim(launch_id, event, EVENTS[event][0] // 2, moment.timestamp()):
+            if not _claim(launch_id, event, claim_seconds(event), moment.timestamp()):
                 continue
             alerts.append((event, row if row.get("id") else launch, due))
 

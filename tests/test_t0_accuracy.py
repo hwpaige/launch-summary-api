@@ -120,6 +120,17 @@ class T0AccuracyTests(unittest.TestCase):
         paired = {row["launch_id"]: row["second_source_id"] for row in acc.report(now=now + 5)["launches"]}
         self.assertEqual(paired, {"ussf": None, "leo": "6358", "starlink": "6251", "ship": "6233"})
 
+    def test_a_launch_in_flight_counts_as_lifted_off(self):
+        acc.observe_ours(_ours(), START)
+        acc.record_push("t5m", _ours()["upcoming"][0], {"net_unix": NET.timestamp()}, 1, 1,
+                        NET.timestamp() - 300)
+        acc.observe_ours(_ours(NET, "Launch in Flight", 6), NET.timestamp() + 60)
+        row = acc.report(now=NET.timestamp() + 120)["launches"][0]
+        self.assertEqual(row["liftoff"], _iso(NET))
+        self.assertEqual(row["liftoff_status"], "Launch in Flight")
+        self.assertEqual(row["pushes"][0]["t0_error_seconds"], 0)
+        self.assertTrue(row["pushes"][0]["attempt_flew"])
+
     def test_far_and_undated_launches_are_not_followed(self):
         acc.observe_ours(_ours(NET + timedelta(days=20)), START)
         acc.observe_ours(_ours(launch_id="month-only", precision="Month"), START)
