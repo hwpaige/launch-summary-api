@@ -679,6 +679,77 @@ class HotLaunchRawTests(unittest.TestCase):
         self.assertEqual(second["rev"], 2)
         self.assertEqual(fetch.call_count, 2)
 
+    def _fresh_record(self, net="2027-09-15T18:30:00Z", status_id=1, status="Go"):
+        return {
+            "id": "next-1",
+            "name": "Next",
+            "net": net,
+            "window_start": net,
+            "window_end": net,
+            "status": {"id": status_id, "name": status},
+        }
+
+    def test_hot_read_moves_the_net_on_the_list_row(self):
+        payload = self._list_payload()
+        self._remember(payload)
+        before = payload["upcoming"][0]["net"]
+
+        with patch.object(app, "r", None), \
+             patch.object(app, "fetch_launch_details", return_value=self._fresh_record()):
+            app.get_launch_raw("next-1", hot=True, internal=True)
+            slim = app.get_launches_slim(internal=True)
+
+        row = slim["upcoming"][0]
+        self.assertNotEqual(before, "2027-09-15T18:30:00Z")
+        self.assertEqual(row["net"], "2027-09-15T18:30:00Z")
+        self.assertEqual(row["time"], "18:30:00")
+        self.assertEqual(row["mission"], payload["upcoming"][0]["mission"])
+        self.assertNotEqual(slim["last_updated"], "2027-09-15T15:50:00Z")
+        self.assertIsNot(app._launches_mem["data"], payload)
+        self.assertEqual(slim["upcoming"][1]["net"], "2027-09-20T16:00:00Z")
+
+    def test_hot_read_with_nothing_new_leaves_the_list_alone(self):
+        payload = self._list_payload()
+        self._remember(payload)
+        row = payload["upcoming"][0]
+        same = self._fresh_record(net=row["net"], status_id=row["status_id"], status=row["status"])
+        for field in app.HOT_LIST_FIELDS:
+            row[field] = app.parse_launch_data(same, is_detailed=True).get(field)
+
+        with patch.object(app, "r", None), \
+             patch.object(app, "fetch_launch_details", return_value=same):
+            app.get_launch_raw("next-1", hot=True, internal=True)
+
+        self.assertIs(app._launches_mem["data"], payload)
+        self.assertEqual(payload["last_updated"], "2027-09-15T15:50:00Z")
+
+    def test_hot_read_of_a_finished_launch_is_left_to_the_list_refresh(self):
+        payload = self._list_payload()
+        self._remember(payload)
+
+        with patch.object(app, "r", None):
+            changed = app._apply_hot_raw_to_list(
+                "next-1", self._fresh_record(status_id=3, status="Launch Successful")
+            )
+
+        self.assertFalse(changed)
+        self.assertIs(app._launches_mem["data"], payload)
+
+    def test_server_polls_the_next_launch_only_inside_the_lead(self):
+        payload = self._list_payload()
+        self._remember(payload)
+        net = app._parse_net_dt(payload["upcoming"][0]["net"]).timestamp()
+
+        with patch.object(app, "r", None), \
+             patch.object(app, "get_next_launch_info", return_value=payload["upcoming"][0]), \
+             patch.object(app, "_refresh_hot_launch_raw") as refresh:
+            far = app.poll_next_launch_hot(now=net - app.HOT_SELF_POLL_LEAD_SEC - 60)
+            near = app.poll_next_launch_hot(now=net - 3600)
+
+        self.assertIsNone(far)
+        self.assertEqual(near, "next-1")
+        refresh.assert_called_once_with("next-1")
+
     def test_hot_is_noop_for_non_current_ids(self):
         stale = {"id": "later-2", "stale": True}
         self._remember(self._list_payload())
