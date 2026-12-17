@@ -7,6 +7,7 @@ countdown alert loop start with the dyno.
 
 import app as app_module
 import launch_alert_push
+import launch_change_push
 import live_activity_push
 import t0_accuracy
 
@@ -27,6 +28,7 @@ except Exception as e:  # pragma: no cover - only on a broken deploy
 if getattr(app_module, "_background_enabled", False):
     live_activity_push.start_worker()
     launch_alert_push.start_worker()
+    launch_change_push.start_worker()
     t0_accuracy.start_worker()
 
 app = app_module.app
