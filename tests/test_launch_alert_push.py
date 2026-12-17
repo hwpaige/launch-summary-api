@@ -1,5 +1,6 @@
 import os
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 
 import launch_alert_push as alerts
@@ -170,6 +171,24 @@ class LaunchAlertPushTests(unittest.TestCase):
         self.assertFalse(alerts._load()[TOKEN_A]["t24h"])
         self.assertEqual(client.post("/alerts/device", json={"token": "z" * 64}).status_code, 400)
         self.assertEqual(client.delete(f"/alerts/device/{TOKEN_A}").json(), {"removed": True})
+
+
+    def test_one_claim_outlasts_the_time_an_alert_stays_due(self):
+        for event, (_lead, grace) in alerts.EVENTS.items():
+            self.assertGreater(alerts.claim_seconds(event), grace, event)
+
+    def test_t5m_is_sent_once_across_its_whole_window(self):
+        alerts.upsert_device(TOKEN_A, t24h=True, t1h=True, t5m=True)
+        sent = []
+        start = NET - timedelta(minutes=5)
+        with unittest.mock.patch.object(alerts, "apns_configured", return_value=True):
+            for offset in range(0, 181, 15):
+                alerts.tick(
+                    now=start + timedelta(seconds=offset),
+                    launches=[_launch()],
+                    sender=lambda *args: sent.append(args[2]) or {"sent": True},
+                )
+        self.assertEqual(sent, ["t5m_nrol-132"])
 
 
 if __name__ == "__main__":

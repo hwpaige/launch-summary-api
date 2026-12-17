@@ -55,6 +55,9 @@ KEY_PREFIX = "t0_accuracy_v1:"
 INDEX_KEY = "t0_accuracy_index_v1"
 LEADS = {"t24h": 24 * 3600, "t1h": 3600, "t5m": 5 * 60}
 FINISHED_STATUS_IDS = (3, 4, 7)
+# "Launch in Flight": it has lifted off, and the result is not in yet.
+IN_FLIGHT_STATUS_ID = 6
+STATE_KEY = "t0_accuracy_second_state_v1"
 
 _lock = threading.RLock()
 _memory: dict = {}
@@ -130,6 +133,9 @@ def observe_ours(data: Optional[dict], now: float) -> int:
                 _describe(record, launch)
                 _put(launch_id, record)
                 changed += 1
+            if launch.get("status_id") == IN_FLIGHT_STATUS_ID and _note_liftoff(record, launch, net.timestamp(), now):
+                _put(launch_id, record)
+                changed += 1
         for launch in (data.get("previous") or [])[:30]:
             if not isinstance(launch, dict) or not launch.get("id"):
                 continue
@@ -139,17 +145,23 @@ def observe_ours(data: Optional[dict], now: float) -> int:
             record = _get(str(launch["id"]))
             if net is None or record is None:
                 continue
-            liftoff = record.get("liftoff") or {}
-            if abs((liftoff.get("net") or 0) - net.timestamp()) < 1 and liftoff.get("status") == launch.get("status"):
-                continue
-            record["liftoff"] = {
-                "net": net.timestamp(),
-                "status": launch.get("status"),
-                "seen_at": liftoff.get("seen_at") or now,
-            }
-            _put(str(launch["id"]), record)
-            changed += 1
+            if _note_liftoff(record, launch, net.timestamp(), now):
+                _put(str(launch["id"]), record)
+                changed += 1
     return changed
+
+
+def _note_liftoff(record: dict, launch: dict, net_unix: float, now: float) -> bool:
+    """Set the liftoff time and status on a record. False when both are already there."""
+    liftoff = record.get("liftoff") or {}
+    if abs((liftoff.get("net") or 0) - net_unix) < 1 and liftoff.get("status") == launch.get("status"):
+        return False
+    record["liftoff"] = {
+        "net": net_unix,
+        "status": launch.get("status"),
+        "seen_at": liftoff.get("seen_at") or now,
+    }
+    return True
 
 
 def observe_second(rows: list, data: Optional[dict], now: float) -> int:
@@ -254,6 +266,7 @@ def report(days: int = 30, now: Optional[float] = None) -> dict:
         for row in launches for change in row["changes"]
         if change.get("we_were_later_by_seconds") is not None
     ]
+    second_state = _second_state_for_report()
     return {
         "generated_at": _iso(moment),
         "days": days,
@@ -261,9 +274,9 @@ def report(days: int = 30, now: Optional[float] = None) -> dict:
             "name": SECOND_SOURCE,
             "enabled": SECOND_INTERVAL_SEC > 0,
             "poll_seconds": SECOND_INTERVAL_SEC,
-            "last_fetch_at": _iso(_second_state["at"]) if _second_state["at"] else None,
-            "last_fetch_ok": _second_state["ok"],
-            "last_fetch_detail": _second_state["detail"],
+            "last_fetch_at": _iso(second_state["at"]) if second_state["at"] else None,
+            "last_fetch_ok": second_state["ok"],
+            "last_fetch_detail": second_state["detail"],
         },
         "summary": {
             "launches": len(launches),
@@ -284,7 +297,7 @@ def report(days: int = 30, now: Optional[float] = None) -> dict:
         "notes": [
             "t0_error_seconds: recorded liftoff minus the T-0 the alert was sent against. Positive means liftoff was later than we said.",
             "we_were_later_by_seconds: when our list first showed a time minus when the second schedule first showed it. Each side is only as fine as its polling.",
-            "Liftoff is the NET on the finished launch in Launch Library.",
+            "Liftoff is the NET on the launch in Launch Library once it is in flight or finished.",
         ],
         "launches": launches,
     }
@@ -403,6 +416,26 @@ def _note_second(ok: bool, detail: str, launches: int) -> None:
     _second_state.update(ok=ok, detail=detail, launches=launches)
     if changed:
         print(f"T-0 accuracy second source: {detail}")
+    # Only the leader process fetches; the report is answered by any of them.
+    client = _redis()
+    if client:
+        try:
+            client.setex(STATE_KEY, RECORD_TTL_SEC, json.dumps(_second_state))
+        except Exception as exc:
+            print(f"T-0 accuracy state write error: {exc}")
+
+
+def _second_state_for_report() -> dict:
+    client = _redis()
+    if client:
+        try:
+            raw = client.get(STATE_KEY)
+            stored = json.loads(raw) if raw else None
+            if isinstance(stored, dict) and (stored.get("at") or 0) >= _second_state["at"]:
+                return stored
+        except Exception as exc:
+            print(f"T-0 accuracy state read error: {exc}")
+    return _second_state
 
 
 # --- store -----------------------------------------------------------------------
