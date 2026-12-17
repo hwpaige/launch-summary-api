@@ -71,6 +71,11 @@ class AlertDeviceIn(BaseModel):
     t24h: bool = True
     t1h: bool = True
     t5m: bool = True
+    # "Launch time changed" alerts. An app build from before they existed does not
+    # send this, and gets none: it has no switch to turn them off.
+    changes: Optional[bool] = None
+    # IANA zone name, so a changed time can be written as the phone shows it.
+    tz: Optional[str] = Field(default=None, max_length=64)
 
 
 def install(fastapi_app: FastAPI) -> None:
@@ -79,7 +84,10 @@ def install(fastapi_app: FastAPI) -> None:
         token = base._normalize_token(body.token)
         if token is None:
             raise HTTPException(status_code=400, detail="token must be hex")
-        stored = upsert_device(token, t24h=body.t24h, t1h=body.t1h, t5m=body.t5m)
+        stored = upsert_device(
+            token, t24h=body.t24h, t1h=body.t1h, t5m=body.t5m,
+            changes=bool(body.changes), tz=body.tz,
+        )
         return {"stored": stored, "push": "enabled" if apns_configured() else "disabled"}
 
     @fastapi_app.delete("/alerts/device/{token}", tags=["Alerts"])
@@ -122,9 +130,11 @@ def apns_configured() -> bool:
     )
 
 
-def upsert_device(token: str, *, t24h: bool, t1h: bool, t5m: bool) -> bool:
-    """Store the device and its toggles. All three off removes it."""
-    if not (t24h or t1h or t5m):
+def upsert_device(
+    token: str, *, t24h: bool, t1h: bool, t5m: bool, changes: bool = False, tz: Optional[str] = None
+) -> bool:
+    """Store the device and its toggles. All of them off removes it."""
+    if not (t24h or t1h or t5m or changes):
         delete_device(token)
         return False
     now = time.time()
@@ -135,6 +145,8 @@ def upsert_device(token: str, *, t24h: bool, t1h: bool, t5m: bool) -> bool:
             "t24h": bool(t24h),
             "t1h": bool(t1h),
             "t5m": bool(t5m),
+            "changes": bool(changes),
+            "tz": tz.strip() if isinstance(tz, str) and tz.strip() else None,
             "registered_at": previous.get("registered_at") or now,
             "updated_at": now,
         })
@@ -214,15 +226,18 @@ def alert_payload(event: str, launch: dict) -> dict:
     }
 
 
-def send_alert(client, token: str, payload: dict, collapse_id: str, expires_unix: float) -> dict:
+def send_alert(
+    client, token: str, payload: dict, collapse_id: str, expires_unix: float,
+    push_type: str = "alert", priority: int = 10,
+) -> dict:
     try:
         response = client.post(
             f"https://{base._apns_host()}/3/device/{token}",
             headers={
                 "authorization": f"bearer {base._apns_jwt()}",
                 "apns-topic": alert_topic(),
-                "apns-push-type": "alert",
-                "apns-priority": "10",
+                "apns-push-type": push_type,
+                "apns-priority": str(priority),
                 "apns-expiration": str(int(expires_unix)),
                 "apns-collapse-id": collapse_id[:64],
             },
@@ -321,7 +336,10 @@ def tick(
     return {"push": "enabled", "sent": sent}
 
 
-def _send_all(tokens: list, payload: dict, collapse_id: str, expires_unix: float, sender: Optional[Callable]) -> list:
+def _send_all(
+    tokens: list, payload: dict, collapse_id: str, expires_unix: float, sender: Optional[Callable],
+    push_type: str = "alert", priority: int = 10,
+) -> list:
     if not tokens:
         return []
     if sender is not None:
@@ -339,7 +357,10 @@ def _send_all(tokens: list, payload: dict, collapse_id: str, expires_unix: float
     # One HTTP/2 connection for every device, a few requests in flight at once.
     with httpx.Client(http2=True, timeout=10.0) as client:
         with ThreadPoolExecutor(max_workers=SEND_WORKERS, thread_name_prefix="launch-alert") as pool:
-            results = pool.map(lambda token: send_alert(client, token, payload, collapse_id, expires_unix), tokens)
+            results = pool.map(
+                lambda token: send_alert(client, token, payload, collapse_id, expires_unix, push_type, priority),
+                tokens,
+            )
             return list(zip(tokens, results))
 
 
