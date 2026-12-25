@@ -465,6 +465,13 @@ _WGS84_E2 = (1.0 / 298.257223563) * (2.0 - 1.0 / 298.257223563)
 _MANIFEST_NAME_RE = re.compile(
     r"(MEME_\d+_STARLINK-(\d+)_\d+_Operational_\d+_UNCLASSIFIED\.txt)"
 )
+_MANIFEST_FILE_RE = re.compile(
+    r"^MEME_(\d+)_STARLINK-(\d+)_"
+)
+_STARLINK_PAYLOAD_RE = re.compile(r"^STARLINK-(\d+)$", re.IGNORECASE)
+# Alpha-5 catalog numbers stop at 339999. SpaceX uses larger internal ids
+# (799501835 on 2026-12-25) in MEME filenames before CelesTrak assigns a NORAD.
+NORAD_CATALOG_ID_MAX = 339999
 _MEME_EPOCH_RE = re.compile(
     r"^(?P<epoch>\d{13}(?:\.\d+)?)\s+"
     r"(?P<x>[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)\s+"
@@ -5645,14 +5652,20 @@ def slim_satcat_index(rows, *, now=None, extra_dates=()):
         launch_date = str(row.get("LAUNCH_DATE") or "")[:10]
         if len(launch_date) != 10:
             continue
-        if launch_date < cutoff and launch_date not in extras:
+        name = str(row.get("OBJECT_NAME") or "").strip()
+        # Starship V3 flights stay in the slim index after SATCAT_RECENT_DAYS so
+        # a later uncatalogued flight cannot inherit their catalogued MEME files.
+        if (
+            launch_date < cutoff
+            and launch_date not in extras
+            and not _post_falcon_starlink_name(name)
+        ):
             continue
         if _satcat_decayed(row):
             continue
         obj_type = str(row.get("OBJECT_TYPE") or "").upper()
         if obj_type in ("R/B", "DEB"):
             continue
-        name = str(row.get("OBJECT_NAME") or "").strip()
         if not name.upper().startswith("STARLINK"):
             continue
         key = (launch_date, norad)
@@ -5906,6 +5919,17 @@ def _fetch_gp_omm_list(url: str, params: dict) -> list:
     return [item for item in data if isinstance(item, dict)]
 
 
+def _merge_gp_omm(best: dict, rows) -> dict:
+    for omm in rows or []:
+        norad = _norad_int((omm or {}).get("NORAD_CAT_ID"))
+        if norad is None:
+            continue
+        prev = best.get(norad)
+        if prev is None or str(omm.get("EPOCH") or "") > str(prev.get("EPOCH") or ""):
+            best[norad] = omm
+    return best
+
+
 def fetch_gp_by_intdes(intdes: str, needed_norads) -> dict:
     """Best OMM per NORAD for one launch designator.
 
@@ -5924,13 +5948,42 @@ def fetch_gp_by_intdes(intdes: str, needed_norads) -> dict:
         except Exception as exc:
             print(f"CelesTrak GP INTDES {intdes} failed for {url}: {exc}")
             continue
-        for omm in rows:
-            norad = _norad_int(omm.get("NORAD_CAT_ID"))
-            if norad is None:
-                continue
-            prev = best.get(norad)
-            if prev is None or str(omm.get("EPOCH") or "") > str(prev.get("EPOCH") or ""):
-                best[norad] = omm
+        _merge_gp_omm(best, rows)
+    return best
+
+
+def fetch_gp_by_catnr(norad) -> dict:
+    """Best OMM for one catalog number. Main GP, then supplemental."""
+    wanted = _norad_int(norad)
+    if wanted is None:
+        return None
+    best = {}
+    for url in (CELESTRAK_GP_URL, CELESTRAK_SUP_GP_URL):
+        if wanted in best:
+            break
+        try:
+            rows = _fetch_gp_omm_list(url, {"CATNR": wanted, "FORMAT": "JSON"})
+        except Exception as exc:
+            print(f"CelesTrak GP CATNR {wanted} failed for {url}: {exc}")
+            continue
+        _merge_gp_omm(best, rows)
+    return best.get(wanted)
+
+
+def _gp_records_for_intdes(intdes: str) -> dict:
+    """Every GP object for one launch, main set plus supplemental.
+
+    SATCAT ``GROUP=starlink`` can omit a still-in-orbit payload that INTDES
+    still lists (STARLINK-40096 / NORAD 101358 on 2026-256).
+    """
+    best = {}
+    for url in (CELESTRAK_GP_URL, CELESTRAK_SUP_GP_URL):
+        try:
+            rows = _fetch_gp_omm_list(url, {"INTDES": intdes, "FORMAT": "JSON"})
+        except Exception as exc:
+            print(f"CelesTrak GP INTDES {intdes} failed for {url}: {exc}")
+            continue
+        _merge_gp_omm(best, rows)
     return best
 
 
@@ -5978,6 +6031,69 @@ def _join_deployed_tles(catalog_rows, generation) -> list:
         if len(satellites) >= DEPLOYED_SAT_CAP:
             break
     return satellites
+
+
+def _recover_satcat_omissions(catalog_rows, satellites, generation):
+    """Add Starlink payloads that INTDES GP lists and SATCAT GROUP omitted.
+
+    CelesTrak's ``GROUP=starlink`` feed dropped STARLINK-40096 (NORAD 101358)
+    while the object stayed in orbit and ``gp.php?INTDES=2026-256`` still
+    returned it. Positions come from that catalog TLE, never from a guess.
+    """
+    have_norad = set()
+    have_name = set()
+    for sat in satellites or []:
+        norad = _norad_int((sat or {}).get("norad_id"))
+        if norad:
+            have_norad.add(norad)
+        name = str((sat or {}).get("name") or "").strip().upper()
+        if name:
+            have_name.add(name)
+    intdes_seen = []
+    for row in catalog_rows or []:
+        intdes = _object_intdes((row or {}).get("object_id"))
+        if intdes and intdes not in intdes_seen:
+            intdes_seen.append(intdes)
+    extra_rows = []
+    extra_sats = []
+    for intdes in intdes_seen[:DEPLOYED_INTDES_CAP]:
+        found = _gp_records_for_intdes(intdes)
+        for norad, omm in sorted(found.items()):
+            name = str((omm or {}).get("OBJECT_NAME") or "").strip()
+            if not _starlink_payload_name(name):
+                continue
+            if norad in have_norad or name.upper() in have_name:
+                continue
+            slim = slim_gp_record(omm)
+            if not slim.get("tle_line1") or not slim.get("tle_line2"):
+                continue
+            record = {
+                "name": slim.get("name") or name,
+                "norad_id": norad,
+                "tle_line1": slim["tle_line1"],
+                "tle_line2": slim["tle_line2"],
+            }
+            if generation:
+                record["generation"] = generation
+            extra_sats.append(record)
+            extra_rows.append({
+                "name": record["name"],
+                "norad_id": norad,
+                "object_id": str(omm.get("OBJECT_ID") or ""),
+            })
+            have_norad.add(norad)
+            have_name.add(record["name"].upper())
+            if len(satellites or []) + len(extra_sats) >= DEPLOYED_SAT_CAP:
+                break
+        if len(satellites or []) + len(extra_sats) >= DEPLOYED_SAT_CAP:
+            break
+    if not extra_sats:
+        return list(catalog_rows or []), list(satellites or [])
+    merged_rows = list(catalog_rows or []) + extra_rows
+    merged_rows.sort(key=lambda row: _norad_int(row.get("norad_id")) or 0)
+    merged_sats = list(satellites or []) + extra_sats
+    merged_sats.sort(key=lambda sat: _norad_int(sat.get("norad_id")) or 0)
+    return merged_rows, merged_sats
 
 
 def _gmst_rad(dt: datetime) -> float:
@@ -6148,6 +6264,42 @@ def manifest_starlink_filenames(text: str) -> list:
             continue
         found[sid] = filename
     return [(sid, found[sid]) for sid in sorted(found)]
+
+
+def manifest_filename_norad(filename, starlink_id=None):
+    """Catalog NORAD from a MEME filename, or None when the file is still uncatalogued.
+
+    Pre-catalog files repeat the STARLINK serial (``MEME_40075_STARLINK-40075_``)
+    or carry a SpaceX internal id above the NORAD range. Catalogued files carry
+    the real NORAD (``MEME_100862_STARLINK-40075_``).
+    """
+    match = _MANIFEST_FILE_RE.match(str(filename or "").rsplit("/", 1)[-1])
+    if not match:
+        return None
+    try:
+        catalog_id = int(match.group(1))
+        sid = int(starlink_id) if starlink_id is not None else int(match.group(2))
+    except (TypeError, ValueError):
+        return None
+    if catalog_id == sid:
+        return None
+    if catalog_id < 1 or catalog_id > NORAD_CATALOG_ID_MAX:
+        return None
+    return catalog_id
+
+
+def _starlink_payload_name(name) -> bool:
+    return bool(_STARLINK_PAYLOAD_RE.match(str(name or "").strip()))
+
+
+def _post_falcon_starlink_name(name) -> bool:
+    match = _STARLINK_PAYLOAD_RE.match(str(name or "").strip())
+    if not match:
+        return False
+    try:
+        return int(match.group(1)) >= SPACEX_POST_FALCON_STARLINK_ID_MIN
+    except ValueError:
+        return False
 
 
 def _meme_window_covers(header: dict, launch_date: str, when: datetime = None) -> bool:
@@ -6387,19 +6539,143 @@ def _manifest_satellites_for_launch(launch_date: str, generation, when: datetime
     return satellites
 
 
-def _manifest_scan_for_launch(launch_date: str, generation, when: datetime = None):
+def _claim_starlink(norads, names, intdes_dates, date, norad=None, name=None, object_id=None):
+    norad = _norad_int(norad)
+    if norad:
+        norads.setdefault(norad, date)
+    text = str(name or "").strip().upper()
+    if text:
+        names.setdefault(text, date)
+    intdes = _object_intdes(object_id)
+    if intdes:
+        intdes_dates.setdefault(intdes, date)
+
+
+def _other_flight_manifest_claims(launch_date: str, satcat_index=None):
+    """NORAD / name / INTDES owned by other catalogued post-Falcon flights."""
+    norads = {}
+    names = {}
+    intdes_dates = {}
+    dates = (satcat_index or {}).get("dates") or {}
+    other_intdes = []
+    this_intdes = []
+    for date, rows in dates.items():
+        for row in rows or []:
+            name = (row or {}).get("name")
+            if date == launch_date:
+                intdes = _object_intdes((row or {}).get("object_id"))
+                if intdes and intdes not in this_intdes:
+                    this_intdes.append(intdes)
+                continue
+            if not _post_falcon_starlink_name(name):
+                continue
+            _claim_starlink(
+                norads,
+                names,
+                intdes_dates,
+                date,
+                norad=(row or {}).get("norad_id"),
+                name=name,
+                object_id=(row or {}).get("object_id"),
+            )
+            intdes = _object_intdes((row or {}).get("object_id"))
+            if intdes and intdes not in other_intdes:
+                other_intdes.append(intdes)
+    for intdes in this_intdes:
+        intdes_dates.setdefault(intdes, launch_date)
+    # INTDES GP still lists sats that GROUP=starlink SATCAT omitted.
+    for intdes in other_intdes[:DEPLOYED_INTDES_CAP * 4]:
+        owner = intdes_dates.get(intdes)
+        if not owner or owner == launch_date:
+            continue
+        try:
+            found = _gp_records_for_intdes(intdes)
+        except Exception as exc:
+            print(f"CelesTrak GP INTDES {intdes} claim lookup failed: {exc}")
+            continue
+        for norad, omm in found.items():
+            name = str((omm or {}).get("OBJECT_NAME") or "").strip()
+            if not _starlink_payload_name(name):
+                continue
+            _claim_starlink(
+                norads,
+                names,
+                intdes_dates,
+                owner,
+                norad=norad,
+                name=name,
+                object_id=(omm or {}).get("OBJECT_ID"),
+            )
+    for date, payload in list(_local_deployed.items()):
+        if date == launch_date or not isinstance(payload, dict):
+            continue
+        for sat in payload.get("satellites") or []:
+            name = (sat or {}).get("name") or (sat or {}).get("id")
+            if not _post_falcon_starlink_name(name):
+                continue
+            _claim_starlink(
+                norads,
+                names,
+                intdes_dates,
+                date,
+                norad=(sat or {}).get("norad_id"),
+                name=name,
+            )
+    return norads, names, intdes_dates
+
+
+def _manifest_claimed_by_other_flight(sid, filename, launch_date, claims, catnr_cache):
+    """True when this MEME file belongs to a different catalogued flight."""
+    norads, names, intdes_dates = claims
+    starlink_name = f"STARLINK-{int(sid)}"
+    if names.get(starlink_name.upper()) not in (None, launch_date):
+        return True
+    norad = manifest_filename_norad(filename, sid)
+    if norad and norads.get(norad) not in (None, launch_date):
+        return True
+    if not norad:
+        return False
+    if norad not in catnr_cache:
+        catnr_cache[norad] = fetch_gp_by_catnr(norad)
+    omm = catnr_cache.get(norad)
+    if not omm:
+        return False
+    gp_name = str(omm.get("OBJECT_NAME") or "").strip().upper()
+    if gp_name and names.get(gp_name) not in (None, launch_date):
+        return True
+    owner = intdes_dates.get(_object_intdes(omm.get("OBJECT_ID")))
+    return bool(owner and owner != launch_date)
+
+
+def _manifest_scan_for_launch(
+    launch_date: str, generation, when: datetime = None, satcat_index=None
+):
     """``(satellites, candidate_count)`` from the SpaceX public manifest.
 
     ``candidate_count`` is the number of post-Falcon files the manifest listed,
     so a caller can tell "manifest had nothing" from "manifest had files but
-    none matched this launch".
+    none matched this launch". Files whose NORAD or STARLINK name already
+    belongs to another catalogued flight are left off this date.
     """
     when = when or datetime.now(timezone.utc)
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
-    candidates = manifest_starlink_filenames(_download_manifest_text())
-    if not candidates:
+    raw_candidates = manifest_starlink_filenames(_download_manifest_text())
+    if not raw_candidates:
         return [], 0
+    if satcat_index is None:
+        satcat_index = _read_satcat_index()
+    claims = _other_flight_manifest_claims(launch_date, satcat_index)
+    catnr_cache = {}
+    candidates = [
+        (sid, filename)
+        for sid, filename in raw_candidates
+        if not _manifest_claimed_by_other_flight(
+            sid, filename, launch_date, claims, catnr_cache
+        )
+    ]
+    if not candidates:
+        return [], len(raw_candidates)
     satellites = []
     workers = min(SPACEX_EPHEM_CONCURRENCY, len(candidates))
     pool = ThreadPoolExecutor(max_workers=workers)
@@ -6711,6 +6987,9 @@ def _rejoin_stale_deployed(target, index, cached):
     if not catalog_rows:
         return None
     fresh = _join_deployed_tles(catalog_rows, target.get("generation"))
+    catalog_rows, fresh = _recover_satcat_omissions(
+        catalog_rows, fresh, target.get("generation")
+    )
     satellites = _merge_deployed_tles(
         catalog_rows, fresh, cached, target.get("generation")
     )
@@ -6780,6 +7059,9 @@ def _refresh_deployed_uncached(target: dict, force: bool = False):
     satellites = []
     if catalog_rows:
         satellites = _join_deployed_tles(catalog_rows, target.get("generation"))
+        catalog_rows, satellites = _recover_satcat_omissions(
+            catalog_rows, satellites, target.get("generation")
+        )
     if satellites:
         payload = _deployed_payload(
             target,
@@ -6808,7 +7090,9 @@ def _refresh_deployed_uncached(target: dict, force: bool = False):
     manifest_candidates = 0
     try:
         manifest_sats, manifest_candidates = _manifest_scan_for_launch(
-            launch_date, target.get("generation")
+            launch_date,
+            target.get("generation"),
+            satcat_index=index if not satcat_failed else _read_satcat_index(),
         )
     except Exception as exc:
         print(f"Deployed SpaceX MANIFEST refresh failed for {launch_date}: {exc}")
@@ -6912,15 +7196,31 @@ def _deployed_last_good(payload) -> bool:
 
 def _deployed_sat_key(sat):
     """NORAD when cataloged, otherwise the SpaceX name (manifest-only objects)."""
+    keys = _deployed_sat_keys(sat)
+    return keys[0] if keys else None
+
+
+def _deployed_sat_keys(sat):
+    """Identity keys for union dedupe: NORAD when present, plus the Starlink name.
+
+    Catalog rows carry a NORAD id. Manifest rows only have ``STARLINK-40075``.
+    Matching on both lets a catalog copy replace a name-only copy of the same
+    satellite.
+    """
     if not isinstance(sat, dict):
-        return None
+        return []
+    keys = []
     norad = _norad_int(sat.get("norad_id"))
     if norad:
-        return ("norad", norad)
+        keys.append(("norad", norad))
     name = str(sat.get("name") or sat.get("id") or "").strip().upper()
     if name:
-        return ("name", name)
-    return None
+        keys.append(("name", name))
+    return keys
+
+
+def _deployed_sat_is_catalog(sat) -> bool:
+    return bool(_norad_int((sat or {}).get("norad_id")))
 
 
 def _launched_v3_targets(now=None):
@@ -6988,9 +7288,10 @@ def _assemble_deployed_union(entries):
     Across flights, ``launch_date`` / ``mission`` are the newest launched
     flight. ``source`` is that shared source, or ``mixed`` when flights that
     contributed satellites disagree. ``stale`` is true when any flight is
-    stale or was deferred. ``count`` is after NORAD/name dedupe; ``catalog_count``
-    is the sum of the per-flight catalog counts before dedupe. ``fetched_at``
-    is the oldest component timestamp.
+    stale or was deferred. ``count`` is after NORAD/name dedupe, preferring
+    a catalog row over a name-only manifest copy of the same satellite.
+    ``catalog_count`` is the sum of the per-flight catalog counts before
+    dedupe. ``fetched_at`` is the oldest component timestamp.
     """
     if (
         len(entries) == 1
@@ -7005,14 +7306,19 @@ def _assemble_deployed_union(entries):
         body["flights"] = [_flight_public_summary(entries[0]["target"], payload)]
         return body
 
-    seen = set()
     satellites = []
+    key_index = {}
     catalog_count = 0
     stale = False
     sources = []
     fetched = []
     ttls = []
     flights = []
+
+    def _remember_sat(sat, pos):
+        for key in _deployed_sat_keys(sat):
+            key_index[key] = pos
+
     for entry in entries:
         target = entry["target"]
         payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
@@ -7030,11 +7336,22 @@ def _assemble_deployed_union(entries):
         if payload.get("satellites"):
             sources.append(payload.get("source") or DEPLOYED_SOURCE)
         for sat in payload.get("satellites") or []:
-            key = _deployed_sat_key(sat)
-            if key is None or key in seen:
+            keys = _deployed_sat_keys(sat)
+            if not keys:
                 continue
-            seen.add(key)
-            satellites.append(sat)
+            existing_pos = None
+            for key in keys:
+                if key in key_index:
+                    existing_pos = key_index[key]
+                    break
+            if existing_pos is None:
+                satellites.append(sat)
+                _remember_sat(sat, len(satellites) - 1)
+                continue
+            existing = satellites[existing_pos]
+            if _deployed_sat_is_catalog(sat) and not _deployed_sat_is_catalog(existing):
+                satellites[existing_pos] = sat
+                _remember_sat(sat, existing_pos)
 
     latest = entries[0]
     latest_target = latest["target"]
@@ -7066,7 +7383,7 @@ def _assemble_deployed_union(entries):
         note = (
             "Starlink objects from launched Starship V3 flights ("
             + ", ".join(dates)
-            + "), deduped by NORAD id, or by name when NORAD is missing. "
+            + "), deduped by NORAD id and Starlink name, preferring catalog rows. "
             + SATELLITE_NOTE
         )
     return {
@@ -7306,7 +7623,8 @@ def get_satellites_deployed(
     With no ``launch_date``, the body is the union of every Starship flight
     whose text contains ``v3`` or ``group 31-`` and whose NET is at or before
     now. Upcoming flights are omitted until that NET. Satellites are deduped
-    by NORAD id, or by name when NORAD is missing (manifest rows). Each flight
+    by NORAD id and Starlink name, preferring a catalog row over a name-only
+    manifest copy of the same satellite. Each flight
     keeps its own cache: a bad, empty, or failed fetch for one date does not
     replace that date's last good satellites or any other flight's.
 
