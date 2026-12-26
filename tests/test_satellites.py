@@ -578,6 +578,18 @@ class DeployedSatelliteTests(unittest.TestCase):
         self.assertEqual(index["dates"]["2020-01-01"], [])
         self.assertNotIn("2020-01-02", index["dates"])
 
+    def test_slim_satcat_index_keeps_aged_v3_rows(self):
+        from datetime import datetime, timezone
+
+        now = datetime(2026, 12, 23, tzinfo=timezone.utc)
+        rows = [
+            _satcat_row("STARLINK-40075", 100862, "2026-225A", "2026-09-28"),
+            _satcat_row("STARLINK-OLD", 100700, "2026-200A", "2026-09-20"),
+        ]
+        index = app.slim_satcat_index(rows, now=now)
+        self.assertEqual(index["dates"]["2026-09-28"][0]["norad_id"], 100862)
+        self.assertNotIn("2026-09-20", index["dates"])
+
     def _route_celestrak(
         self,
         satcat_rows,
@@ -602,10 +614,28 @@ class DeployedSatelliteTests(unittest.TestCase):
                 if name not in ephemerides:
                     raise AssertionError(url)
                 return _text_response(ephemerides[name])
-            intdes = (params or {}).get("INTDES")
+            params = params or {}
+            intdes = params.get("INTDES")
+            catnr = params.get("CATNR")
             if url == app.CELESTRAK_GP_URL:
+                if catnr is not None:
+                    wanted = int(catnr)
+                    rows = []
+                    for group in list(gp_by_intdes.values()) + list(sup_by_intdes.values()):
+                        rows.extend(
+                            row for row in group
+                            if int(row.get("NORAD_CAT_ID") or 0) == wanted
+                        )
+                    return _json_response(rows)
                 return _json_response(gp_by_intdes.get(intdes, []))
             if url == app.CELESTRAK_SUP_GP_URL:
+                if catnr is not None:
+                    wanted = int(catnr)
+                    rows = [
+                        row for group in sup_by_intdes.values() for row in group
+                        if int(row.get("NORAD_CAT_ID") or 0) == wanted
+                    ]
+                    return _json_response(rows)
                 return _json_response(sup_by_intdes.get(intdes, []))
             raise AssertionError(url)
 
@@ -671,8 +701,9 @@ class DeployedSatelliteTests(unittest.TestCase):
         self.assertNotIn(25544, [row["norad_id"] for row in body["satellites"]])
         self.assertFalse(any(url == app.SPACEX_MANIFEST_URL for url, _params in calls))
         gp_calls = [params for url, params in calls if url == app.CELESTRAK_GP_URL]
-        self.assertEqual(gp_calls, [{"INTDES": "2026-219", "FORMAT": "JSON"}])
-        self.assertFalse(any(url == app.CELESTRAK_SUP_GP_URL for url, _params in calls))
+        self.assertIn({"INTDES": "2026-219", "FORMAT": "JSON"}, gp_calls)
+        # INTDES is also read after the join so a SATCAT omission can be recovered.
+        self.assertTrue(any(url == app.CELESTRAK_SUP_GP_URL for url, _params in calls))
 
     def test_supplemental_gp_fills_norads_missing_from_main_gp(self):
         rows = [_satcat_row("STARLINK-38381", 100753, "2026-219A", "2026-09-28")]
@@ -702,7 +733,12 @@ class DeployedSatelliteTests(unittest.TestCase):
             body = app.get_satellites_deployed(launch_date="2026-09-28", internal=True)
 
         self.assertEqual(body["satellites"][0]["norad_id"], 100753)
-        self.assertEqual([url for url, _params in calls], [app.CELESTRAK_SATCAT_URL])
+        self.assertEqual(calls[0][0], app.CELESTRAK_SATCAT_URL)
+        self.assertFalse(any(url == app.SPACEX_MANIFEST_URL for url, _params in calls))
+        self.assertTrue(any(
+            url == app.CELESTRAK_GP_URL and (params or {}).get("INTDES") == "2026-219"
+            for url, params in calls
+        ))
 
     def test_catalog_without_tle_is_not_unavailable(self):
         rows = [_satcat_row("STARLINK-38381", 100753, "2026-219A", "2026-09-28")]
@@ -832,7 +868,11 @@ class DeployedSatelliteTests(unittest.TestCase):
             [sat["norad_id"] for sat in body["satellites"]],
             [44714, 100753],
         )
-        intdes = sorted(params["INTDES"] for url, params in calls if url == app.CELESTRAK_GP_URL)
+        intdes = sorted({
+            params["INTDES"]
+            for url, params in calls
+            if url == app.CELESTRAK_GP_URL and params.get("INTDES")
+        })
         self.assertEqual(intdes, ["2026-219", "2026-220"])
 
 
@@ -901,6 +941,20 @@ class ManifestEphemerisTests(unittest.TestCase):
         self.assertEqual(
             [sid for sid, _name in app.manifest_starlink_filenames(text)],
             [40075, 40103],
+        )
+        self.assertIsNone(app.manifest_filename_norad(_f14_filename(40075), 40075))
+        self.assertEqual(
+            app.manifest_filename_norad(
+                "MEME_100862_STARLINK-40075_3581800_Operational_1_UNCLASSIFIED.txt",
+                40075,
+            ),
+            100862,
+        )
+        self.assertIsNone(
+            app.manifest_filename_norad(
+                "MEME_799501835_STARLINK-40106_3581759_Operational_1_UNCLASSIFIED.txt",
+                40106,
+            )
         )
 
     def test_meme_sample_interpolates_geodetic_and_fits_a_tle(self):
@@ -1516,7 +1570,7 @@ class SpaceTrackPrimaryTests(unittest.TestCase):
         def fake_get(url, params=None, **kwargs):
             if url == app.CELESTRAK_SATCAT_URL:
                 raise requests.exceptions.SSLError("TLS EOF")
-            if url == app.CELESTRAK_GP_URL:
+            if url in (app.CELESTRAK_GP_URL, app.CELESTRAK_SUP_GP_URL):
                 return _json_response([_v3_omm()])
             raise AssertionError(url)
 
@@ -2165,9 +2219,10 @@ class DeployedUnionTests(unittest.TestCase):
         intdes = [
             params.get("INTDES")
             for url, params in calls
-            if url == app.CELESTRAK_GP_URL
+            if url == app.CELESTRAK_GP_URL and params.get("INTDES")
         ]
-        self.assertEqual(intdes, ["2026-219"])
+        self.assertEqual(sorted(set(intdes)), ["2026-219"])
+        self.assertNotIn("2026-200", intdes)
         self.assertNotIn("2026-08-01", app._local_deployed)
 
     def test_flight_14_launched_and_flight_15_upcoming_returns_26(self):
@@ -2218,6 +2273,211 @@ class DeployedUnionTests(unittest.TestCase):
         self.assertEqual(single["launch_date"], "2026-09-28")
         self.assertEqual(single["source"], "spacex-manifest-ephemeris")
         self.assertNotIn("flights", single)
+
+    def test_union_prefers_catalog_row_over_manifest_name_copy(self):
+        catalog = _deployed_sat("STARLINK-40075", 100862)
+        catalog["tle_line1"] = "1 A0862U catalog-tle-line-1-padding-xxxxx"
+        catalog["tle_line2"] = "2 A0862 catalog-tle-line-2-padding-xxxxx"
+        manifest = _deployed_sat("STARLINK-40075")
+        manifest["tle_line1"] = "1 00000U manifest-tle-line-1-padding-xxxx"
+        manifest["tle_line2"] = "2 00000 manifest-tle-line-2-padding-xxxx"
+        _store_deployed(
+            "2026-09-28",
+            FLIGHT_14["mission"],
+            [catalog],
+        )
+        _store_deployed(
+            "2026-12-21",
+            "Starship | Starlink Group 31-3 (Starship Flight 16)",
+            [manifest, _deployed_sat("STARLINK-40106")],
+            source="spacex-manifest-ephemeris",
+        )
+        flight_16 = {
+            "id": "flight-16",
+            "mission": "Starship | Starlink Group 31-3 (Starship Flight 16)",
+            "name": "Starship | Starlink Group 31-3 (Starship Flight 16)",
+            "rocket": "Starship",
+            "net": "2026-12-21T00:00:00Z",
+        }
+        launches = self._launches([FLIGHT_14, flight_16])
+        with patch.object(app, "r", None), \
+             patch.object(app, "datetime", ManifestEphemerisTests._frozen_at(2026, 12, 23, 12, 0, 0)), \
+             patch.object(app, "_load_launch_payload", return_value=launches), \
+             patch.object(app.requests, "get", side_effect=AssertionError("upstream")):
+            body = app.get_satellites_deployed(internal=True)
+
+        names = [sat["name"] for sat in body["satellites"]]
+        self.assertEqual(sorted(names), ["STARLINK-40075", "STARLINK-40106"])
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(body["count"], 2)
+        kept = next(sat for sat in body["satellites"] if sat["name"] == "STARLINK-40075")
+        self.assertEqual(kept["norad_id"], 100862)
+        self.assertIn("A0862", kept["tle_line1"])
+        self.assertNotIn("00000", kept["tle_line1"])
+        flight_16_summary = next(
+            flight for flight in body["flights"] if flight["launch_date"] == "2026-12-21"
+        )
+        self.assertEqual(flight_16_summary["count"], 2)
+
+
+FLIGHT_15_LAUNCHED = {
+    "id": "flight-15",
+    "mission": "Starship | Starlink Group 31-2 (Starship Flight 15)",
+    "name": "Starship | Starlink Group 31-2 (Starship Flight 15)",
+    "rocket": "Starship",
+    "description": "V3 Starlink",
+    "net": "2026-11-13T00:00:00Z",
+}
+
+FLIGHT_16 = {
+    "id": "flight-16",
+    "mission": "Starship | Starlink Group 31-3 (Starship Flight 16)",
+    "name": "Starship | Starlink Group 31-3 (Starship Flight 16)",
+    "rocket": "Starship",
+    "description": "V3 Starlink",
+    "net": "2026-12-21T00:00:00Z",
+}
+
+
+def _meme_name(norad, sid):
+    return f"MEME_{norad}_STARLINK-{sid}_3581800_Operational_1_UNCLASSIFIED.txt"
+
+
+class DeployedCatalogManifestDedupeTests(unittest.TestCase):
+    """Catalogued V3 flights plus a later manifest fallback must not double-count."""
+
+    def setUp(self):
+        app._reset_cache_coordination_for_tests()
+
+    def test_satcat_omission_is_recovered_from_intdes_gp(self):
+        rows = [
+            _satcat_row("STARLINK-40127", 101359, "2026-256B", "2026-11-13"),
+        ]
+        omitted = _v3_omm(101358, "STARLINK-40096", "2026-256A")
+        kept = _v3_omm(101359, "STARLINK-40127", "2026-256B")
+        router = DeployedSatelliteTests()
+        fake_get, calls = router._route_celestrak(
+            rows,
+            gp_by_intdes={"2026-256": [omitted, kept]},
+        )
+        with patch.object(app, "r", None), \
+             patch.object(app.requests, "get", side_effect=fake_get):
+            body = app.get_satellites_deployed(launch_date="2026-11-13", internal=True)
+
+        self.assertEqual(body["source"], "celestrak-satcat")
+        self.assertEqual(body["count"], 2)
+        self.assertEqual(body["catalog_count"], 2)
+        self.assertEqual(
+            [sat["name"] for sat in body["satellites"]],
+            ["STARLINK-40096", "STARLINK-40127"],
+        )
+        recovered = body["satellites"][0]
+        self.assertEqual(recovered["norad_id"], 101358)
+        self.assertTrue(recovered["tle_line1"].startswith("1 A1358"))
+        self.assertTrue(any(
+            url == app.CELESTRAK_GP_URL and (params or {}).get("INTDES") == "2026-256"
+            for url, params in calls
+        ))
+        self.assertFalse(any(url == app.SPACEX_MANIFEST_URL for url, _params in calls))
+
+    def test_newer_manifest_flight_does_not_claim_older_catalogued_files(self):
+        rolled = ManifestEphemerisTests._rolled_meme("2026-12-23", 357)
+        f14_a = _meme_name(100862, 40075)
+        f14_b = _meme_name(100878, 40076)
+        f15_kept = _meme_name(101359, 40127)
+        f15_omitted = _meme_name(101358, 40096)
+        f16_a = _meme_name(799501835, 40106)
+        f16_b = _meme_name(799501836, 40107)
+        manifest = "\n".join([f14_a, f14_b, f15_kept, f15_omitted, f16_a, f16_b]) + "\n"
+        satcat = [
+            _satcat_row("STARLINK-40075", 100862, "2026-225A", "2026-09-28"),
+            _satcat_row("STARLINK-40076", 100878, "2026-225B", "2026-09-28"),
+            _satcat_row("STARLINK-40127", 101359, "2026-256B", "2026-11-13"),
+        ]
+        gp = {
+            "2026-225": [
+                _v3_omm(100862, "STARLINK-40075", "2026-225A"),
+                _v3_omm(100878, "STARLINK-40076", "2026-225B"),
+            ],
+            "2026-256": [
+                _v3_omm(101358, "STARLINK-40096", "2026-256A"),
+                _v3_omm(101359, "STARLINK-40127", "2026-256B"),
+            ],
+        }
+        router = DeployedSatelliteTests()
+        fake_get, calls = router._route_celestrak(
+            satcat,
+            gp_by_intdes=gp,
+            manifest=manifest,
+            ephemerides={
+                f14_a: rolled,
+                f14_b: rolled,
+                f15_kept: rolled,
+                f15_omitted: rolled,
+                f16_a: rolled,
+                f16_b: rolled,
+            },
+        )
+        launches = {
+            "upcoming": [],
+            "previous": [FLIGHT_14, FLIGHT_15_LAUNCHED, FLIGHT_16],
+            "last_updated": None,
+        }
+        with patch.object(app, "r", None), \
+             patch.object(app, "datetime", ManifestEphemerisTests._frozen_at(2026, 12, 23, 9, 0, 0)), \
+             patch.object(app, "_load_launch_payload", return_value=launches), \
+             patch.object(app.requests, "get", side_effect=fake_get):
+            body = app.get_satellites_deployed(internal=True)
+            flight_16 = app.get_satellites_deployed(launch_date="2026-12-21", internal=True)
+            flight_15 = app.get_satellites_deployed(launch_date="2026-11-13", internal=True)
+
+        self.assertEqual(flight_16["source"], "spacex-manifest-ephemeris")
+        self.assertEqual(flight_16["count"], 2)
+        self.assertEqual(
+            [sat["name"] for sat in flight_16["satellites"]],
+            ["STARLINK-40106", "STARLINK-40107"],
+        )
+        self.assertEqual(flight_15["source"], "celestrak-satcat")
+        self.assertEqual(flight_15["count"], 2)
+        self.assertEqual(
+            sorted(sat["name"] for sat in flight_15["satellites"]),
+            ["STARLINK-40096", "STARLINK-40127"],
+        )
+        self.assertEqual(flight_15["satellites"][0]["norad_id"], 101358)
+
+        names = [sat["name"] for sat in body["satellites"]]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(body["count"], 6)
+        self.assertEqual(
+            sorted(names),
+            [
+                "STARLINK-40075",
+                "STARLINK-40076",
+                "STARLINK-40096",
+                "STARLINK-40106",
+                "STARLINK-40107",
+                "STARLINK-40127",
+            ],
+        )
+        catalog_40075 = next(sat for sat in body["satellites"] if sat["name"] == "STARLINK-40075")
+        self.assertEqual(catalog_40075["norad_id"], 100862)
+        recovered = next(sat for sat in body["satellites"] if sat["name"] == "STARLINK-40096")
+        self.assertEqual(recovered["norad_id"], 101358)
+        flights = {flight["launch_date"]: flight for flight in body["flights"]}
+        self.assertEqual(flights["2026-12-21"]["count"], 2)
+        self.assertEqual(flights["2026-11-13"]["count"], 2)
+        self.assertEqual(flights["2026-09-28"]["count"], 2)
+        self.assertEqual(body["catalog_count"], 6)
+        meme_files = [
+            url.rsplit("/", 1)[-1]
+            for url, _params in calls
+            if isinstance(url, str) and url.startswith(app.SPACEX_EPHEM_BASE)
+            and not url.endswith("MANIFEST.txt")
+        ]
+        self.assertTrue(meme_files)
+        self.assertTrue(all("STARLINK-40106" in name or "STARLINK-40107" in name for name in meme_files))
+        self.assertFalse(any("STARLINK-40075" in name for name in meme_files))
+        self.assertFalse(any("STARLINK-40096" in name for name in meme_files))
 
 
 def requests_ssl_error():
