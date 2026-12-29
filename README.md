@@ -1,6 +1,6 @@
 # SpaceX Launch Summary API
 
-A witty, high-performance API that provides "Cities Skylines" style narratives for recent SpaceX launches. It uses the xAI Grok API to transform technical launch data into dry, humorous descriptions suitable for scrolling tickers, dashboards, and monitoring tools.
+A witty, high-performance API that provides "Cities Skylines" style narratives for recent SpaceX launches. It uses the xAI Grok API to transform technical launch data into dry, humorous descriptions suitable for scrolling tickers, dashboards, and monitoring tools. Launch Buddy notification copy (`/notify/copy`, the `notify_copy` field on upcoming launches, and the server's T-24h / T-1h / T-5m push alerts) uses the built-in template and does not call xAI.
 
 ## Live API Access
 
@@ -509,6 +509,18 @@ Sections, included only when the source has them:
 ```text
 GET /launch/6208f972-18ec-490f-bbe5-6f5c6cfcd48c/insights
 ```
+
+---
+
+### 15. Notification copy (Launch Buddy)
+
+Short title and body for upcoming-launch alerts. The copy is the built-in template. This path does not call xAI. Past-launch narratives still use Grok.
+
+*   **Endpoint:** `GET /notify/copy` or `POST /notify/copy`
+*   **Events:** `t24h`, `t1h`, `t5m`, `scrub`
+*   **Response fields:** `title`, `body`, `launch_id`, `event`, `cached`, `model`
+*   **Also on the list:** each upcoming launch in `GET /launches` and `GET /launches_slim` carries `notify_copy.t24h`, `notify_copy.t1h`, and `notify_copy.t5m` with the same template `title` and `body`. The server's own countdown push alerts use that template too.
+*   **Caching:** Template copy is cached for 6 hours, keyed by the launch fields that change the text. A cache hit is returned only when the stored title and body already match the current template.
 
 ---
 

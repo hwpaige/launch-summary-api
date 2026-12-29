@@ -141,6 +141,14 @@ class LaunchAlertPushTests(unittest.TestCase):
             "body": "NROL-132 lifts off in 5 minutes.",
         })
 
+    def test_push_copy_is_the_template_even_when_the_list_has_other_text(self):
+        launch = _launch()
+        launch["notify_copy"] = {"t1h": {"title": "T-1h: RICH COPY", "body": "Last coffee before liftoff."}}
+        copy = alerts.alert_copy("t1h", launch)
+        self.assertEqual(copy["title"], "T-1h: NROL-132")
+        self.assertNotIn("RICH", copy["title"])
+        self.assertIn("T-1 hour", copy["body"])
+
     def test_dead_token_is_removed(self):
         alerts.upsert_device(TOKEN_A, t24h=True, t1h=True, t5m=True)
         sender = self._sender({"sent": False, "unregistered": True})

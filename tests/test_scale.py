@@ -127,7 +127,7 @@ class ListNotifyCopyTests(unittest.TestCase):
         self.assertIn("70%", json.dumps(data["upcoming"][1]["notify_copy"]["t1h"]))
         self.assertNotIn("notify_copy", data["previous"][0])
 
-    def test_cached_text_is_used_and_shares_the_key_a_client_request_would_use(self):
+    def test_list_copy_is_the_template_even_when_cache_holds_other_text(self):
         launch = _launch("u1")
         client_request = app.NotifyCopyRequest(
             launch_id="u1",
@@ -144,10 +144,12 @@ class ListNotifyCopyTests(unittest.TestCase):
             {"title": "T-1h: Starlink 10-20", "body": "Last coffee before liftoff."},
         )
         data = {"upcoming": [launch], "previous": []}
-        app.attach_notify_copy(data)
+        with patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")):
+            app.attach_notify_copy(data)
+        title, body = app.fallback_notify_copy(client_request)
         self.assertEqual(
             data["upcoming"][0]["notify_copy"]["t1h"],
-            {"title": "T-1h: Starlink 10-20", "body": "Last coffee before liftoff."},
+            {"title": title, "body": body},
         )
         self.assertIn("T-24h", data["upcoming"][0]["notify_copy"]["t24h"]["title"])
 
@@ -173,10 +175,11 @@ class ListNotifyCopyTests(unittest.TestCase):
         self.assertEqual(sorted(served), ["t1h", "t24h", "t5m"])
         self.assertEqual(sorted(served["t24h"]), ["body", "title"])
 
-    def test_no_grok_call_is_started_while_background_work_is_off(self):
-        with patch.object(app, "_begin_notify_copy_flight") as flight:
-            app.attach_notify_copy({"upcoming": [_launch("u1")], "previous": []})
-        flight.assert_not_called()
+    def test_list_attach_does_not_call_grok(self):
+        with patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")):
+            data = {"upcoming": [_launch("u1")], "previous": []}
+            app.attach_notify_copy(data)
+        self.assertEqual(sorted(data["upcoming"][0]["notify_copy"]), ["t1h", "t24h", "t5m"])
 
 
 class UserWeatherCellTests(unittest.TestCase):

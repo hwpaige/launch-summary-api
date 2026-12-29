@@ -31,21 +31,18 @@ load_dotenv()  # Load environment variables from .env if present
 GROK_MODEL = "grok-4-1-fast-reasoning"
 GROK_API_URL = "https://api.x.ai/v1/chat/completions"
 # The cache key holds every field the text is written from (NET, status, probability,
-# pad...), so a change regenerates at once. The TTL only bounds how often unchanged
-# text is rewritten, and each rewrite is one Grok call per launch and alert.
+# pad...), so a change rebuilds the template at once. The TTL only bounds how long
+# unchanged template copy stays cached. Notification copy does not call xAI.
 NOTIFY_COPY_TTL = 6 * 3600
 # Countdown alerts whose text is shipped on each upcoming launch in the list.
 LIST_NOTIFY_EVENTS = ("t24h", "t1h", "t5m")
-# Request-path wait for Grok. Past this, the handler returns template copy
-# and the in-flight call fills the cache. Hard cap for the handler is ~2s.
+# Kept so `/notify/copy` still sends `X-Notify-Copy-Budget`. Template copy is
+# built on the request and does not wait on an upstream model.
 NOTIFY_COPY_BUDGET_SEC = 1.5
-# Background Grok socket budget (connect, read). Longer than the request
-# budget so a slow completion can still warm the cache, but a hung socket
-# cannot pin a worker.
-NOTIFY_COPY_GROK_TIMEOUT = (3.0, 12.0)
 NOTIFY_TITLE_MAX = 50
 NOTIFY_BODY_MAX = 150
-NOTIFY_COPY_CACHE_PREFIX = "notify_copy_v2"
+# Bumped from v2 so leftover Grok-written cache entries are not served.
+NOTIFY_COPY_CACHE_PREFIX = "notify_copy_v3"
 NotifyEvent = Literal["t5m", "t1h", "t24h", "scrub"]
 
 app = FastAPI(
@@ -53,15 +50,15 @@ app = FastAPI(
     description=(
         "Witty SpaceX launch narratives, upcoming-launch data, weather, "
         "cached satellite GP/TLE for the dashboard globe, and "
-        "Launch Buddy notification copy. Past-launch narratives and "
-        "`/notify/copy` both use the xAI Grok model "
-        f"`{GROK_MODEL}` via `XAI_API_KEY`."
+        "Launch Buddy notification copy. Past-launch narratives use the xAI "
+        f"Grok model `{GROK_MODEL}` via `XAI_API_KEY`. `/notify/copy` and the "
+        "countdown text on the launch list use the built-in template."
     ),
     openapi_tags=[
         {
             "name": "Notifications",
             "description": (
-                "Grok-powered push/local-notification title+body for Launch Buddy "
+                "Template push/local-notification title+body for Launch Buddy "
                 "upcoming-launch alerts (`t24h`, `t1h`, `t5m`, `scrub`). "
                 "Includes launch probability in the copy when provided."
             ),
@@ -326,9 +323,7 @@ _local_cache = {
     "last_updated": None
 }
 _local_notify_copy = {}
-_notify_copy_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="notify-copy")
-_notify_copy_flights = {}
-_notify_copy_flights_lock = threading.RLock()
+_notify_copy_cache_lock = threading.RLock()
 _local_metrics = {
     "total_requests": 0,
     "cache_hits": 0,
@@ -975,9 +970,7 @@ def _reset_cache_coordination_for_tests():
     _local_weather_store.clear()
     _local_raw_launches.clear()
     _local_hot_raw.clear()
-    _drain_notify_copy_flights(timeout=1.0)
-    with _notify_copy_flights_lock:
-        _notify_copy_flights.clear()
+    with _notify_copy_cache_lock:
         _local_notify_copy.clear()
     _launches_mem["data"] = None
     _launches_mem["at"] = 0.0
@@ -1405,6 +1398,7 @@ def _hydrate_launch_payload(data):
 
 
 def _remember_launches(data):
+    attach_notify_copy(data)
     _launches_mem["data"] = data
     _launches_mem["at"] = time.time()
     _launches_mem["retry_at"] = 0.0
@@ -2701,11 +2695,10 @@ Output as a Python list assignment: launch_descriptions = [...]"""
 
 
 def call_grok(prompt, temperature=0.7, max_tokens=4000, timeout=None):
-    """Shared xAI Grok chat-completions path used by narratives and notify copy.
+    """xAI Grok chat-completions path used by past-launch narratives.
 
     ``timeout`` is a requests timeout (seconds or ``(connect, read)``).
-    Narrative generation leaves it unset. Notify copy always sets one so a
-    stalled socket cannot outlive the background fill.
+    Narrative generation leaves it unset.
     """
     headers = {
         "Authorization": f"Bearer {os.getenv('XAI_API_KEY')}",
@@ -2731,7 +2724,7 @@ def call_grok(prompt, temperature=0.7, max_tokens=4000, timeout=None):
 
 
 class NotifyCopyRequest(BaseModel):
-    """Launch Buddy upcoming-launch alert input for Grok notification copy."""
+    """Launch Buddy upcoming-launch alert input for template notification copy."""
 
     launch_id: str = Field(..., examples=["a7e1c2d4-1111-4b2a-9c33-0f1e2d3c4b5a"], description="Launch Library / Launch Buddy launch id")
     event: NotifyEvent = Field(
@@ -2933,7 +2926,7 @@ def _notify_copy_cache_key_for(payload: NotifyCopyRequest):
 def _get_notify_copy_cached(key):
     """Local memory first so a warm worker does not wait on Redis."""
     now = time.time()
-    with _notify_copy_flights_lock:
+    with _notify_copy_cache_lock:
         entry = _local_notify_copy.get(key)
         if entry:
             data, expires_at = entry
@@ -2942,7 +2935,7 @@ def _get_notify_copy_cached(key):
             _local_notify_copy.pop(key, None)
     cached = get_cached_data(key)
     if isinstance(cached, dict) and cached.get("title") and cached.get("body"):
-        with _notify_copy_flights_lock:
+        with _notify_copy_cache_lock:
             _local_notify_copy[key] = (cached, time.time() + NOTIFY_COPY_TTL)
         return cached
     return None
@@ -2950,12 +2943,12 @@ def _get_notify_copy_cached(key):
 
 def _set_notify_copy_cached(key, data):
     set_cached_data(key, data, ttl=NOTIFY_COPY_TTL)
-    with _notify_copy_flights_lock:
+    with _notify_copy_cache_lock:
         _local_notify_copy[key] = (data, time.time() + NOTIFY_COPY_TTL)
 
 
 def fallback_notify_copy(payload: NotifyCopyRequest):
-    """Template copy used when Grok is unavailable. Still includes probability."""
+    """Deterministic template title+body for an upcoming-launch alert. Includes probability."""
     mission = _short_mission(payload.mission)
     pad = (payload.pad or "").strip()
     status = (payload.status or "").strip()
@@ -2980,83 +2973,6 @@ def fallback_notify_copy(payload: NotifyCopyRequest):
     title = _clip_notify_text(title, NOTIFY_TITLE_MAX)
     body = _clip_notify_text(body, NOTIFY_BODY_MAX)
     return _ensure_probability_in_copy(title, body, payload.probability)
-
-
-def _event_prompt_instructions(event):
-    if event == "t5m":
-        return (
-            "t5m: liftoff is five minutes away; this is the last call to tune in. "
-            "Include the mission short name and a T-5m feel. Include the pad if it fits."
-        )
-    if event == "t1h":
-        return (
-            "t1h: convey T-1 hour urgency without sounding like spam. "
-            "Include the mission short name and a T-1h feel. Include the pad if it fits."
-        )
-    if event == "t24h":
-        return (
-            "t24h: this is a 24-hour heads-up, not last-call. "
-            "Include the mission short name and a T-24h feel. Include the pad if it fits."
-        )
-    return (
-        "scrub: make it clear plans changed (scrub / delay / hold). "
-        "Include the new status if given."
-    )
-
-
-def build_notify_copy_prompt(payload: NotifyCopyRequest):
-    prob = _normalize_probability(payload.probability)
-    if prob is None:
-        probability_line = "not provided — do not invent a percentage"
-    else:
-        probability_line = f"{prob} (ALWAYS mention this, e.g. '70% go' or 'weather 40%')"
-
-    return f"""Write a short push notification for an upcoming SpaceX launch alert.
-
-Event type: {payload.event}
-Mission: {payload.mission or "Unknown mission"}
-NET: {payload.net or "unknown"}
-Status: {payload.status or "unknown"}
-Previous status: {payload.previous_status or "n/a"}
-Pad: {payload.pad or "unknown"}
-Rocket: {payload.rocket or "unknown"}
-Orbit: {payload.orbit or "unknown"}
-Launch probability: {probability_line}
-
-Tone: witty but clear, spaceflight-nerd friendly — same spirit as Cities Skylines / Kerbal Space Program notifications, but SHORT enough for a phone banner.
-
-Rules:
-- Title ≤ {NOTIFY_TITLE_MAX} characters. Body ≤ {NOTIFY_BODY_MAX} characters.
-- No markdown, no hashtags, at most one emoji (zero is preferred).
-- ALWAYS mention launch probability when it is provided (e.g. "70% go" or "weather 40%").
-- {_event_prompt_instructions(payload.event)}
-- Return ONLY a JSON object: {{"title":"...","body":"..."}}
-
-Examples:
-- t24h: {{"title":"T-24h: Starlink 10-20","body":"Falcon 9 is on the 24-hour clock at SLC-40. Weather 80% go."}}
-- t1h: {{"title":"T-1h: Starlink 10-20","body":"T-1 hour at SLC-40. 70% go — last coffee before liftoff."}}
-- t5m: {{"title":"T-5m: Starlink 10-20","body":"Five minutes to liftoff at SLC-40. 70% go — eyes up."}}
-- scrub: {{"title":"Hold: Starlink 10-20","body":"Go became Hold at SLC-40. Plans changed; weather 40%."}}
-"""
-
-
-def _parse_notify_copy_response(generated_text):
-    text = (generated_text or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text).strip()
-    candidates = [text]
-    match = re.search(r"\{[^{}]*\"title\"[^{}]*\"body\"[^{}]*\}", text, flags=re.DOTALL)
-    if match:
-        candidates.append(match.group(0))
-    for candidate in candidates:
-        try:
-            data = json.loads(candidate)
-        except (TypeError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict) and data.get("title") and data.get("body"):
-            return str(data["title"]), str(data["body"])
-    raise ValueError("No valid notify copy JSON found in Grok response")
 
 
 def _notify_copy_result(payload: NotifyCopyRequest, title, body, cached: bool):
@@ -3124,60 +3040,6 @@ def _notify_copy_with_cached_launch(payload: NotifyCopyRequest) -> NotifyCopyReq
     return payload.model_copy(update=updates)
 
 
-def _produce_notify_copy(payload: NotifyCopyRequest):
-    """Rich path. Upstream failures become template copy; this does not raise."""
-    try:
-        generated_text = call_grok(
-            build_notify_copy_prompt(payload),
-            temperature=0.7,
-            max_tokens=250,
-            timeout=NOTIFY_COPY_GROK_TIMEOUT,
-        )
-        title, body = _parse_notify_copy_response(generated_text)
-        title = _clip_notify_text(title, NOTIFY_TITLE_MAX)
-        body = _clip_notify_text(body, NOTIFY_BODY_MAX)
-        title, body = _ensure_probability_in_copy(title, body, payload.probability)
-    except Exception as exc:
-        print(f"Notify copy Grok fallback: {exc}")
-        title, body = fallback_notify_copy(payload)
-    return {"title": title, "body": body}
-
-
-def _run_notify_copy_flight(cache_key, payload: NotifyCopyRequest, increment_metrics: bool):
-    if increment_metrics:
-        increment_metric("api_calls")
-    produced = _produce_notify_copy(payload)
-    _set_notify_copy_cached(cache_key, produced)
-    return produced
-
-
-def _begin_notify_copy_flight(cache_key, payload: NotifyCopyRequest, increment_metrics: bool):
-    """Return the single in-flight future for this key, starting one if needed."""
-    with _notify_copy_flights_lock:
-        state = _notify_copy_flights.get(cache_key)
-        if state is not None:
-            future, started = state
-            if not future.done():
-                return future, started
-        started = time.monotonic()
-        future = _notify_copy_executor.submit(
-            _run_notify_copy_flight,
-            cache_key,
-            payload,
-            increment_metrics,
-        )
-        _notify_copy_flights[cache_key] = (future, started)
-
-        def _clear(done, key=cache_key):
-            with _notify_copy_flights_lock:
-                current = _notify_copy_flights.get(key)
-                if current is not None and current[0] is done:
-                    _notify_copy_flights.pop(key, None)
-
-        future.add_done_callback(_clear)
-        return future, started
-
-
 def _list_notify_request(launch, event):
     """The /notify/copy request a client would send for this launch and alert."""
     probability = launch.get("probability")
@@ -3206,9 +3068,8 @@ def attach_notify_copy(data):
 
     The text is the same for every device, but each client asked `/notify/copy` for it
     once per launch and alert, about 45 requests per device per refresh. With it on
-    the list a client needs none. Cached Grok text when there is some, else the
-    template; a miss starts one Grok call (same key a client's request would use) and
-    its text is on the list at the next refresh.
+    the list a client needs none. The copy is the built-in template, including for
+    the server's own push alerts. This path does not call xAI.
     """
     if not isinstance(data, dict):
         return data
@@ -3219,14 +3080,7 @@ def attach_notify_copy(data):
         for event in LIST_NOTIFY_EVENTS:
             try:
                 payload = _list_notify_request(launch, event)
-                cache_key = _notify_copy_cache_key_for(payload)
-                cached = _get_notify_copy_cached(cache_key)
-                if cached:
-                    title, body = cached["title"], cached["body"]
-                else:
-                    title, body = fallback_notify_copy(payload)
-                    if _background_enabled:
-                        _begin_notify_copy_flight(cache_key, payload, False)
+                title, body = fallback_notify_copy(payload)
             except Exception as exc:
                 print(f"Notify copy for list skipped ({launch.get('id')} {event}): {exc}")
                 continue
@@ -3235,69 +3089,39 @@ def attach_notify_copy(data):
     return data
 
 
-def _drain_notify_copy_flights(timeout=1.0):
-    """Wait briefly so a test's background fill can finish before the next case."""
-    deadline = time.monotonic() + max(0.0, timeout)
-    while time.monotonic() < deadline:
-        with _notify_copy_flights_lock:
-            pending = [state[0] for state in _notify_copy_flights.values() if not state[0].done()]
-        if not pending:
-            return
-        time.sleep(0.02)
-
-
 def _template_notify_result(payload: NotifyCopyRequest):
     title, body = fallback_notify_copy(payload)
     return _notify_copy_result(payload, title, body, cached=False)
 
 
 def generate_notify_copy(payload: NotifyCopyRequest, increment_metrics: bool = False):
-    """Cached notification title+body.
+    """Cached template notification title+body.
 
-    Cache hits return immediately. A miss waits at most ``NOTIFY_COPY_BUDGET_SEC``
-    for Grok. If that budget expires, or Grok/upstream fails, the response is
-    deterministic template copy with the same JSON shape. The rich call keeps
-    running in the background (one flight per cache key) and fills the cache.
+    Always returns the built-in template. A cache hit is used only when the stored
+    title and body already match that template, so leftover model-written copy is
+    never served. This path does not call xAI.
     """
     try:
-        return _generate_notify_copy_bounded(payload, increment_metrics=increment_metrics)
+        return _generate_notify_copy_from_template(payload, increment_metrics=increment_metrics)
     except Exception as exc:
         print(f"Notify copy failed closed to template: {exc}")
         return _template_notify_result(payload)
 
 
-def _generate_notify_copy_bounded(payload: NotifyCopyRequest, increment_metrics: bool = False):
+def _generate_notify_copy_from_template(payload: NotifyCopyRequest, increment_metrics: bool = False):
     payload = _notify_copy_with_cached_launch(payload)
+    title, body = fallback_notify_copy(payload)
     cache_key = _notify_copy_cache_key_for(payload)
     cached = _get_notify_copy_cached(cache_key)
-    if cached:
+    if cached and cached.get("title") == title and cached.get("body") == body:
         if increment_metrics:
             increment_metric("cache_hits")
-        return _notify_copy_result(payload, cached["title"], cached["body"], cached=True)
+        return _notify_copy_result(payload, title, body, cached=True)
 
     if increment_metrics:
         increment_metric("cache_misses")
-
-    future, started = _begin_notify_copy_flight(cache_key, payload, increment_metrics)
-    if future.done():
-        produced = future.result()
-        return _notify_copy_result(payload, produced["title"], produced["body"], cached=False)
-
-    remaining = NOTIFY_COPY_BUDGET_SEC - (time.monotonic() - started)
-    if remaining <= 0:
-        return _template_notify_result(payload)
-    try:
-        produced = future.result(timeout=remaining)
-    except FuturesTimeout:
-        print(
-            f"Notify copy budget {NOTIFY_COPY_BUDGET_SEC:.1f}s exceeded "
-            f"for {payload.launch_id} {payload.event}; serving template"
-        )
-        return _template_notify_result(payload)
-    except Exception as exc:
-        print(f"Notify copy flight failed closed to template: {exc}")
-        return _template_notify_result(payload)
-    return _notify_copy_result(payload, produced["title"], produced["body"], cached=False)
+    _set_notify_copy_cached(cache_key, {"title": title, "body": body})
+    return _notify_copy_result(payload, title, body, cached=False)
 
 
 # --- Ported Fetch Functions from functions.py ---
@@ -7794,7 +7618,7 @@ def _load_launch_payload(force=False, strict=False):
     held = _launches_mem["data"]
     if not force and held is not None:
         if (now - _launches_mem["at"]) < LAUNCHES_MEM_TTL or now < _launches_mem["retry_at"]:
-            return held
+            return attach_notify_copy(held)
     read_failed = False
     if force:
         data = refresh_launches_internal()
@@ -7809,7 +7633,7 @@ def _load_launch_payload(force=False, strict=False):
     if not data:
         if held is not None:
             _launches_mem["retry_at"] = now + CACHE_READ_BACKOFF_SEC
-            return held
+            return attach_notify_copy(held)
         if strict and read_failed:
             raise CacheUnavailable("launches")
         return {"upcoming": [], "previous": [], "last_updated": None}
@@ -8446,21 +8270,19 @@ def _notify_copy_from_params(
     "/notify/copy",
     response_model=NotifyCopyResponse,
     tags=["Notifications"],
-    summary="Generate Grok notification copy",
+    summary="Generate notification copy",
     response_description="Short title+body for a Launch Buddy push/local notification",
 )
 def post_notify_copy(payload: NotifyCopyRequest, response: Response):
     """Generate short push/local-notification title+body for an upcoming launch.
 
-    Uses the same xAI Grok model as past-launch narratives
-    (`grok-4-1-fast-reasoning` via `XAI_API_KEY`). Cached for ~1 hour
-    keyed by launch id, event, NET, status, previous status, probability,
-    and the other copy fields. Cache hits return immediately.
+    Returns the built-in template. Past-launch narratives still use xAI Grok
+    (`grok-4-1-fast-reasoning` via `XAI_API_KEY`); this route does not.
+    Cached for 6 hours keyed by launch id, event, NET, status, previous status,
+    probability, and the other copy fields. Cache hits return immediately when
+    the stored text is the current template.
 
-    The request waits at most ~1.5s. If Grok does not finish, or the upstream
-    call fails, the response is template copy (HTTP 200, same JSON shape) and
-    the rich call fills the cache in the background. Invalid input is still 422.
-    No Launch Library fetch is made on this path.
+    Invalid input is still 422. No Launch Library fetch is made on this path.
 
     Supported `event` values:
     - **t24h** — 24 hours before NET
@@ -8479,7 +8301,7 @@ def post_notify_copy(payload: NotifyCopyRequest, response: Response):
     "/notify/copy",
     response_model=NotifyCopyResponse,
     tags=["Notifications"],
-    summary="Generate Grok notification copy (query params)",
+    summary="Generate notification copy (query params)",
     response_description="Short title+body for a Launch Buddy push/local notification",
 )
 def get_notify_copy(
