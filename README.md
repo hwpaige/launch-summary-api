@@ -30,7 +30,7 @@ Returns a chronological list (newest first) of witty descriptions for recent Spa
   "last_updated": "2026-01-04T15:00:00.000000+00:00"
 }
 ```
-*   **Caching:** Results are cached for 1 hour. The API uses incremental generation to append new launches without changing existing witty descriptions.
+*   **Caching:** Results are cached for 1 hour. The API uses incremental generation to append new launches without changing existing witty descriptions. After an xAI outage it fills launches that still lack a narrative inside a 90-day / 40-launch window, and does not regenerate narratives that already exist.
 
 ### 2. Get Launch Data (default slim)
 Returns structured upcoming and previous SpaceX launches. **Default payload is slim** (no `all_data`): the same convenience fields spacex-dashboard already keeps after `pop('all_data')` — `mission`, `net`, `pad`, `video_url`, next-launch `trajectory_data`, etc.
@@ -236,7 +236,7 @@ Manually triggers the API to poll for new launches and generate new narratives u
   "timestamp": "2026-01-04T15:00:00Z"
 }
 ```
-*   **Behavior:** Incremental. It only generates narratives for launches not already in the cache.
+*   **Behavior:** Incremental. It only generates narratives for launches not already in the cache, including launches missed while xAI was unavailable. Existing narratives are left unchanged.
 
 ### 9. Dashboard Snapshot (Recommended for Kiosk / PWA)
 One response with every cloud-side payload the dashboard needs. Device hardware, Wi-Fi, brightness, hostname, and local settings stay on the Pi.

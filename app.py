@@ -334,6 +334,17 @@ _local_metrics_history = []
 
 CACHE_KEY = "launch_narratives_v2"
 CACHE_TIME_KEY = "last_updated_v2"
+# Past-launch narratives look back this far, and never farther, so a long xAI
+# outage can be filled without rewriting the whole launch history.
+NARRATIVE_LOOKBACK_DAYS = 90
+NARRATIVE_FETCH_LIMIT = 40
+# One Grok call per refresh. A gap longer than this continues on the next cycle.
+NARRATIVE_MAX_PER_REFRESH = 20
+NARRATIVE_BACKOFF_KEY = "narrative_grok_backoff_v1"
+NARRATIVE_BACKOFF_BASE_SEC = 15 * 60
+NARRATIVE_BACKOFF_MAX_SEC = 6 * 3600
+_narrative_grok_backoff = {"until": 0.0, "failures": 0}
+_NARRATIVE_KEY_RE = re.compile(r"^(\d{1,2})/(\d{1,2})\s+(\d{4})")
 METRICS_KEY = "app_metrics_v2"
 METRICS_HISTORY_KEY = "app_metrics_history_v2"
 LAUNCHES_CACHE_KEY = "launches_cache_v2"
@@ -976,6 +987,7 @@ def _reset_cache_coordination_for_tests():
     _launches_mem["at"] = 0.0
     _launches_mem["retry_at"] = 0.0
     _narratives_mem.update({"payload": None, "at": 0.0, "retry_at": 0.0})
+    _narrative_grok_backoff.update({"until": 0.0, "failures": 0})
     with _prebuilt_json_lock:
         _prebuilt_json.clear()
     _ll_backoff["until"] = 0.0
@@ -2566,74 +2578,269 @@ def get_metrics(include_history=True, range_type="1h"):
     }
 
 
+def _normalize_narrative_key(value):
+    """Return a zero-padded 'MM/DD HHMM' key, or None if the text has none."""
+    if not isinstance(value, str):
+        return None
+    match = _NARRATIVE_KEY_RE.match(value.strip())
+    if not match:
+        return None
+    month, day, hhmm = match.groups()
+    try:
+        return f"{int(month):02d}/{int(day):02d} {hhmm}"
+    except ValueError:
+        return None
+
+
+def _narrative_key_datetime(value, now=None):
+    """Infer a UTC datetime for a narrative key, rolling the year back near January."""
+    now = now or datetime.now(timezone.utc)
+    key = _normalize_narrative_key(value)
+    if not key:
+        return None
+    month_s, rest = key.split("/", 1)
+    day_s, hhmm = rest.split(" ")
+    try:
+        parsed = datetime(
+            now.year,
+            int(month_s),
+            int(day_s),
+            int(hhmm[:2]),
+            int(hhmm[2:]),
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return None
+    if parsed > now + timedelta(days=2):
+        try:
+            parsed = parsed.replace(year=now.year - 1)
+        except ValueError:
+            return None
+    return parsed
+
+
+def _narrative_keys(narratives):
+    keys = set()
+    for narr in narratives or []:
+        key = _normalize_narrative_key(narr)
+        if key:
+            keys.add(key)
+    return keys
+
+
+def _oldest_narrative_datetime(narratives, now=None):
+    oldest = None
+    for narr in narratives or []:
+        parsed = _narrative_key_datetime(narr, now=now)
+        if parsed is None:
+            continue
+        if oldest is None or parsed < oldest:
+            oldest = parsed
+    return oldest
+
+
+def _parse_narrative_launch(launch):
+    net_str = launch["net"]
+    try:
+        net_dt = datetime.fromisoformat(net_str.replace("Z", "+00:00"))
+    except ValueError:
+        net_dt = datetime.strptime(net_str, "%Y-%m-%dT%H:%M:%SZ")
+    if net_dt.tzinfo is None:
+        net_dt = net_dt.replace(tzinfo=timezone.utc)
+    orbit = "Unknown"
+    mission = launch.get("mission")
+    if isinstance(mission, dict):
+        orbit_obj = mission.get("orbit") or {}
+        if isinstance(orbit_obj, dict):
+            orbit = orbit_obj.get("name") or "Unknown"
+    pad = launch.get("pad")
+    pad_name = pad.get("name") if isinstance(pad, dict) else (pad or "Unknown")
+    rocket = launch.get("rocket") if isinstance(launch.get("rocket"), dict) else {}
+    configuration = rocket.get("configuration") if isinstance(rocket.get("configuration"), dict) else {}
+    status = launch.get("status")
+    status_name = status.get("name") if isinstance(status, dict) else (status or "Unknown")
+    return {
+        "date_time": net_dt.strftime("%m/%d %H%M"),
+        "net_dt": net_dt,
+        "mission": launch.get("name") or "Unknown",
+        "pad": pad_name,
+        "rocket": configuration.get("name") or "Unknown",
+        "orbit": orbit,
+        "status": status_name,
+    }
+
+
+def _missing_narrative_launches(launches, existing_narratives, now=None):
+    """Launches that still need a narrative, newest first, inside the fill window."""
+    existing_keys = _narrative_keys(existing_narratives)
+    oldest_dt = _oldest_narrative_datetime(existing_narratives, now=now)
+    missing = []
+    for launch in launches:
+        key = _normalize_narrative_key(launch["date_time"])
+        if key and key in existing_keys:
+            continue
+        # Stay inside the stored history. Older launches outside that window
+        # are left alone so a refresh cannot rewrite the whole catalog.
+        if existing_narratives and oldest_dt is not None and launch["net_dt"] < oldest_dt:
+            continue
+        missing.append(launch)
+    return missing
+
+
+def _read_narrative_backoff():
+    until = float(_narrative_grok_backoff.get("until") or 0.0)
+    failures = int(_narrative_grok_backoff.get("failures") or 0)
+    stored = get_cached_data(NARRATIVE_BACKOFF_KEY)
+    if isinstance(stored, dict):
+        until = max(until, float(stored.get("until") or 0.0))
+        failures = max(failures, int(stored.get("failures") or 0))
+    return until, failures
+
+
+def _write_narrative_backoff(until, failures):
+    _narrative_grok_backoff["until"] = float(until)
+    _narrative_grok_backoff["failures"] = int(failures)
+    ttl = max(1, int(until - time.time()) + 60) if until else 60
+    set_cached_data(
+        NARRATIVE_BACKOFF_KEY,
+        {"until": float(until), "failures": int(failures)},
+        ttl=ttl,
+    )
+
+
+def _clear_narrative_backoff():
+    _write_narrative_backoff(0.0, 0)
+
+
+def _narrative_generation_backing_off(now=None):
+    now = time.time() if now is None else now
+    until, _failures = _read_narrative_backoff()
+    return now < until
+
+
+def _note_narrative_grok_failure():
+    _until, failures = _read_narrative_backoff()
+    failures += 1
+    delay = min(
+        NARRATIVE_BACKOFF_MAX_SEC,
+        NARRATIVE_BACKOFF_BASE_SEC * (2 ** (failures - 1)),
+    )
+    until = time.time() + delay
+    _write_narrative_backoff(until, failures)
+    print(f"Narrative Grok backoff {delay:.0f}s after {failures} failure(s).")
+
+
+def _parse_generated_narratives(generated_text):
+    new_descriptions = re.findall(r'["\'](\d{1,2}/\d{1,2} \d{4}: .*?)["\']', generated_text)
+    if not new_descriptions:
+        start_idx = generated_text.find("[")
+        end_idx = generated_text.rfind("]") + 1
+        if start_idx != -1 and end_idx > start_idx:
+            try:
+                parsed = ast.literal_eval(generated_text[start_idx:end_idx])
+            except Exception:
+                parsed = None
+            if isinstance(parsed, list):
+                new_descriptions = parsed
+    if not new_descriptions:
+        raise ValueError("No valid launch descriptions found in response")
+    if not isinstance(new_descriptions, list) or not all(isinstance(d, str) for d in new_descriptions):
+        raise ValueError("Parsed content is not a list of strings")
+    return new_descriptions
+
+
+def _align_generated_narratives(generated, launches):
+    """Keep one narrative per requested launch, newest first, with a stable key."""
+    by_key = {}
+    for desc in generated:
+        key = _normalize_narrative_key(desc)
+        if key and key not in by_key:
+            by_key[key] = desc
+    aligned = []
+    for launch in launches:
+        key = _normalize_narrative_key(launch["date_time"])
+        if key and key in by_key:
+            aligned.append(by_key[key])
+    if aligned:
+        return aligned
+    if len(generated) == len(launches):
+        rewritten = []
+        for launch, desc in zip(launches, generated):
+            text = desc.split(": ", 1)[-1] if ": " in desc else desc
+            rewritten.append(f"{launch['date_time']}: {text}")
+        return rewritten
+    return []
+
+
+def _merge_narratives_newest_first(new_descriptions, existing_narratives, now=None):
+    """Insert new narratives into the existing newest-first history."""
+    merged = list(existing_narratives or [])
+    existing_keys = _narrative_keys(merged)
+    ordered_new = sorted(
+        new_descriptions,
+        key=lambda narr: _narrative_key_datetime(narr, now=now)
+        or datetime.min.replace(tzinfo=timezone.utc),
+    )
+    for narr in ordered_new:
+        key = _normalize_narrative_key(narr)
+        if key and key in existing_keys:
+            continue
+        narr_dt = _narrative_key_datetime(narr, now=now)
+        insert_at = 0
+        if narr_dt is not None:
+            insert_at = len(merged)
+            for idx, old in enumerate(merged):
+                old_dt = _narrative_key_datetime(old, now=now)
+                if old_dt is None or old_dt < narr_dt:
+                    insert_at = idx
+                    break
+        merged.insert(insert_at, narr)
+        if key:
+            existing_keys.add(key)
+    return merged
+
+
 def generate_narratives(existing_narratives=None):
-    """Fetch launches and generate narratives using Grok, appending new ones only."""
+    """Fetch launches and generate narratives using Grok, appending new ones only.
+
+    The Launch Library read stays inside ``NARRATIVE_LOOKBACK_DAYS`` and
+    ``NARRATIVE_FETCH_LIMIT``. When history already exists, launches in that
+    window that still lack a narrative are filled, at most
+    ``NARRATIVE_MAX_PER_REFRESH`` per call, without rewriting older history.
+    A Grok failure backs off so the same missing launches are not retried on
+    every refresh.
+    """
+    if _narrative_generation_backing_off():
+        raise ValueError("Narrative generation backing off after a Grok failure")
+
     increment_metric("api_calls")
     current_time = datetime.now(timezone.utc)
-    three_months_ago = current_time - timedelta(days=90)
-    # Use v2.3.0
+    lookback_start = current_time - timedelta(days=NARRATIVE_LOOKBACK_DAYS)
     url = (
         f"https://ll.thespacedevs.com/2.3.0/launches/previous/"
         f"?lsp__name=SpaceX"
-        f"&net__gte={three_months_ago.strftime('%Y-%m-%d')}"
+        f"&net__gte={lookback_start.strftime('%Y-%m-%d')}"
         f"&net__lte={current_time.strftime('%Y-%m-%d')}"
-        f"&limit=5"
+        f"&limit={NARRATIVE_FETCH_LIMIT}"
         f"&ordering=-net"
     )
     response = requests.get(url)
     if response.status_code != 200:
         raise ValueError(f"Failed to fetch launches: {response.status_code}")
 
-    data = response.json().get('results', [])
-
-    launches = []
-    for launch in data:
-        net_str = launch['net']
-        # Handle cases where Z might be missing or other ISO formats
-        try:
-            net_dt = datetime.fromisoformat(net_str.replace('Z', '+00:00'))
-        except ValueError:
-            # Fallback if the format is slightly different
-            net_dt = datetime.strptime(net_str, "%Y-%m-%dT%H:%M:%SZ")
-
-        date_time = net_dt.strftime("%m/%d %H%M")
-
-        mission = launch['name']
-        pad = launch['pad']['name']
-        rocket = launch['rocket']['configuration']['name']
-        orbit = launch.get('mission', {}).get('orbit', {}).get('name', 'Unknown')
-        status = launch['status']['name']
-
-        launches.append({
-            "date_time": date_time,
-            "mission": mission,
-            "pad": pad,
-            "rocket": rocket,
-            "orbit": orbit,
-            "status": status
-        })
+    launches = [_parse_narrative_launch(launch) for launch in response.json().get("results", [])]
 
     if not launches:
         return existing_narratives if existing_narratives else []
 
-    # Identify new launches not in the current cache
-    existing_keys = set()
     if existing_narratives:
-        for narr in existing_narratives:
-            # Extract "MM/DD HHMM" from the start of the narrative
-            parts = narr.split(': ', 1)
-            if parts:
-                existing_keys.add(parts[0])
-
-    new_launches = [l for l in launches if l['date_time'] not in existing_keys]
-
-    if existing_narratives and not new_launches:
-        print("No new launches found. Cache is up to date.")
-        return existing_narratives
-
-    # If we have existing narratives, only process the new ones to append
-    # If no cache exists, process all fetched launches
-    launches_to_process = new_launches if existing_narratives else launches
+        missing = _missing_narrative_launches(launches, existing_narratives, now=current_time)
+        if not missing:
+            print("No new launches found. Cache is up to date.")
+            return existing_narratives
+        launches_to_process = missing[:NARRATIVE_MAX_PER_REFRESH]
+    else:
+        launches_to_process = launches[:NARRATIVE_MAX_PER_REFRESH]
 
     launch_list = "\n".join([
         f"{l['date_time']}: {l['mission']} from {l['pad']}, {l['rocket']} to {l['orbit']}, status {l['status']}"
@@ -2659,38 +2866,28 @@ Output as a Python list assignment: launch_descriptions = [...]"""
     try:
         generated_text = call_grok(prompt, temperature=0.7, max_tokens=4000)
     except Exception as e:
+        _note_narrative_grok_failure()
         raise ValueError(f"Grok API call failed: {str(e)}")
 
     try:
-        # Robust extraction: find all strings that match the pattern "month/day HHMM: description"
-        new_descriptions = re.findall(r'["\'](\d{1,2}/\d{1,2} \d{4}: .*?)["\']', generated_text)
-
-        if not new_descriptions:
-            # Fallback for alternative formatting
-            start_idx = generated_text.find('[')
-            end_idx = generated_text.rfind(']') + 1
-            if start_idx != -1 and end_idx > start_idx:
-                try:
-                    list_str = generated_text[start_idx:end_idx]
-                    new_descriptions = ast.literal_eval(list_str)
-                except:
-                    pass
-
+        new_descriptions = _align_generated_narratives(
+            _parse_generated_narratives(generated_text),
+            launches_to_process,
+        )
         if not new_descriptions:
             raise ValueError("No valid launch descriptions found in response")
 
-        if not isinstance(new_descriptions, list) or not all(isinstance(d, str) for d in new_descriptions):
-            raise ValueError("Parsed content is not a list of strings")
-
         print(f"Successfully generated {len(new_descriptions)} new narratives.")
+        _clear_narrative_backoff()
 
         if existing_narratives:
-            # Prepend new ones while preserving the full existing history.
-            combined = new_descriptions + existing_narratives
-            return combined
+            return _merge_narratives_newest_first(
+                new_descriptions, existing_narratives, now=current_time
+            )
 
         return new_descriptions
     except Exception as e:
+        _note_narrative_grok_failure()
         raise ValueError(f"Failed to parse Grok response: {str(e)}")
 
 
@@ -3845,7 +4042,7 @@ def fetch_external_narratives():
 
 def refresh_narratives_internal():
     """Internal helper to refresh narratives cache."""
-    def _do():
+    def _refresh():
         print("Refreshing narratives cache...")
         cached_narratives = get_cached_data(CACHE_KEY)
         if not cached_narratives:
@@ -3864,6 +4061,12 @@ def refresh_narratives_internal():
         except Exception as e:
             print(f"Error in refresh_narratives_internal: {e}")
             return cached_narratives
+
+    def _do():
+        result = _redis_single_flight("narratives", _refresh)
+        if result is None:
+            return get_cached_data(CACHE_KEY) or _local_cache["launch_narratives"]
+        return result
 
     return _narratives_flight.do(_do)
 
