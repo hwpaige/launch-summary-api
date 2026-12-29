@@ -210,7 +210,15 @@ def claim_seconds(event: str) -> int:
 
 
 def alert_copy(event: str, launch: dict) -> dict:
-    """The text the list already carries for this alert, else a plain line."""
+    """Built-in template text for this alert. Does not call xAI."""
+    app_module = base._app()
+    if app_module is not None and launch.get("id"):
+        try:
+            payload = app_module._list_notify_request(launch, event)
+            title, body = app_module.fallback_notify_copy(payload)
+            return {"title": title, "body": body}
+        except Exception:
+            pass
     copies = launch.get("notify_copy")
     copy = copies.get(event) if isinstance(copies, dict) else None
     if isinstance(copy, dict) and copy.get("title") and copy.get("body"):

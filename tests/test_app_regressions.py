@@ -342,56 +342,61 @@ class NotifyCopyTests(unittest.TestCase):
         self.assertIn("plans changed", scrub_body.lower())
         self.assertIn("40%", f"{scrub_title} {scrub_body}")
 
-    def test_generate_notify_copy_uses_shared_grok_path_and_caches(self):
-        calls = []
-
-        def fake_grok(prompt, temperature=0.7, max_tokens=4000, timeout=None):
-            calls.append(prompt)
-            self.assertIn("t1h", prompt)
-            self.assertIn("70", prompt)
-            self.assertIsNotNone(timeout)
-            return '{"title":"T-1h: Starlink 10-20","body":"T-1 hour at SLC-40. 70% go."}'
-
+    def test_generate_notify_copy_uses_template_and_caches(self):
         with patch.object(app, "r", None), \
-             patch.object(app, "call_grok", side_effect=fake_grok):
+             patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")):
             first = app.generate_notify_copy(self._payload())
             second = app.generate_notify_copy(self._payload())
             rescheduled = app.generate_notify_copy(self._payload(net="2026-09-06T04:15:00Z"))
             different_prob = app.generate_notify_copy(self._payload(probability=40))
 
+        title, body = app.fallback_notify_copy(self._payload())
         self.assertFalse(first["cached"])
         self.assertTrue(second["cached"])
+        self.assertEqual(first["title"], title)
+        self.assertEqual(first["body"], body)
         self.assertEqual(first["title"], second["title"])
         self.assertEqual(first["model"], app.GROK_MODEL)
         self.assertFalse(rescheduled["cached"])
         self.assertFalse(different_prob["cached"])
-        self.assertEqual(len(calls), 3)
         self.assertIn("70%", first["body"])
+        self.assertIn("40%", f"{different_prob['title']} {different_prob['body']}")
 
-    def test_generate_notify_copy_falls_back_when_grok_fails(self):
+    def test_generate_notify_copy_stays_on_template_when_grok_would_fail(self):
         with patch.object(app, "r", None), \
              patch.object(app, "call_grok", side_effect=ValueError("Grok down")):
             result = app.generate_notify_copy(self._payload(event="t24h", probability=55))
 
+        title, body = app.fallback_notify_copy(self._payload(event="t24h", probability=55))
         self.assertFalse(result["cached"])
         self.assertEqual(result["event"], "t24h")
+        self.assertEqual(result["title"], title)
+        self.assertEqual(result["body"], body)
         self.assertIn("T-24h", result["title"])
         self.assertIn("55%", f"{result['title']} {result['body']}")
         self.assertEqual(result["model"], app.GROK_MODEL)
 
-    def test_probability_injected_when_grok_omits_it(self):
+    def test_cached_model_copy_is_replaced_with_the_template(self):
+        payload = self._payload(probability=70)
+        title, body = app.fallback_notify_copy(payload)
         with patch.object(app, "r", None), \
-             patch.object(app, "call_grok", return_value='{"title":"T-1h: Starlink","body":"T-1 hour at SLC-40. Stack is hot."}'):
-            result = app.generate_notify_copy(self._payload(probability=70))
+             patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")):
+            app._set_notify_copy_cached(
+                app._notify_copy_cache_key_for(payload),
+                {"title": "T-1h: RICH COPY", "body": "Rich path finished. 70% go."},
+            )
+            result = app.generate_notify_copy(payload)
 
-        self.assertIn("70%", f"{result['title']} {result['body']}")
+        self.assertFalse(result["cached"])
+        self.assertEqual(result["title"], title)
+        self.assertEqual(result["body"], body)
+        self.assertNotIn("RICH", result["title"])
 
     def test_http_get_and_post_notify_copy(self):
         from fastapi.testclient import TestClient
 
-        grok_json = '{"title":"T-24h: Starlink 10-20","body":"24-hour clock at SLC-40. 80% go."}'
         with patch.object(app, "r", None), \
-             patch.object(app, "call_grok", return_value=grok_json), \
+             patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")), \
              patch.object(app, "_background_enabled", False):
             client = TestClient(app.app)
             get_resp = client.get(
@@ -422,6 +427,16 @@ class NotifyCopyTests(unittest.TestCase):
         self.assertEqual(get_body["event"], "t24h")
         self.assertIn("80%", f"{get_body['title']} {get_body['body']}")
         self.assertEqual(get_body["model"], app.GROK_MODEL)
+        self.assertEqual(
+            (get_body["title"], get_body["body"]),
+            app.fallback_notify_copy(app.NotifyCopyRequest(
+                launch_id="launch-notify-1",
+                event="t24h",
+                mission="Starlink Group 10-20",
+                pad="SLC-40",
+                probability=80,
+            )),
+        )
 
         self.assertEqual(post_resp.status_code, 200)
         post_body = post_resp.json()
@@ -448,14 +463,9 @@ class NotifyCopyTests(unittest.TestCase):
         self.assertTrue(result["title"])
         self.assertTrue(result["body"])
 
-    def test_notify_copy_cache_hit_returns_same_shape_without_second_grok(self):
-        calls = []
-
-        def fake_grok(prompt, temperature=0.7, max_tokens=4000, timeout=None):
-            calls.append(prompt)
-            return '{"title":"T-1h: Starlink 10-20","body":"T-1 hour at SLC-40. 70% go."}'
-
-        with patch.object(app, "r", None), patch.object(app, "call_grok", side_effect=fake_grok):
+    def test_notify_copy_cache_hit_returns_same_shape_without_calling_grok(self):
+        with patch.object(app, "r", None), \
+             patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")):
             hits_before = app._local_metrics["cache_hits"]
             calls_before = app._local_metrics["api_calls"]
             first = app.generate_notify_copy(self._payload(), increment_metrics=True)
@@ -469,55 +479,37 @@ class NotifyCopyTests(unittest.TestCase):
         self.assertEqual(first["body"], second["body"])
         self._assert_notify_shape(first, "t1h", "launch-notify-1")
         self._assert_notify_shape(second, "t1h", "launch-notify-1")
-        self.assertEqual(len(calls), 1)
         self.assertLess(elapsed, 0.2)
         self.assertEqual(app._local_metrics["cache_hits"], hits_before + 1)
-        self.assertEqual(app._local_metrics["api_calls"], calls_before + 1)
+        self.assertEqual(app._local_metrics["api_calls"], calls_before)
 
-    def test_notify_copy_budget_timeout_returns_template_and_fills_cache(self):
-        started = threading.Event()
-        release = threading.Event()
-        calls = []
-
-        def slow_grok(prompt, temperature=0.7, max_tokens=4000, timeout=None):
-            calls.append(time.perf_counter())
-            started.set()
-            release.wait(timeout=5)
-            return '{"title":"T-1h: RICH COPY","body":"Rich path finished. 70% go."}'
-
+    def test_notify_copy_returns_template_immediately(self):
         payload = self._payload()
         with patch.object(app, "r", None), \
-             patch.object(app, "call_grok", side_effect=slow_grok), \
+             patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")), \
              patch.object(app, "fetch_launch_details", side_effect=AssertionError("launch fetch")):
             t0 = time.perf_counter()
             result = app.generate_notify_copy(payload)
             elapsed = time.perf_counter() - t0
-            self.assertTrue(started.wait(1))
-            # A joiner that arrives after the budget must not start another Grok call.
-            late = app.generate_notify_copy(payload)
-            release.set()
-            app._drain_notify_copy_flights(timeout=3)
             cached = app.generate_notify_copy(payload)
 
-        self.assertLess(elapsed, 2.0)
-        self.assertGreaterEqual(elapsed, 1.0)
+        title, body = app.fallback_notify_copy(payload)
+        self.assertLess(elapsed, 0.5)
         self.assertFalse(result["cached"])
         self._assert_notify_shape(result, "t1h", "launch-notify-1")
+        self.assertEqual(result["title"], title)
+        self.assertEqual(result["body"], body)
         self.assertIn("T-1h", result["title"])
-        self.assertNotIn("RICH", result["title"])
         self.assertIn("70%", f"{result['title']} {result['body']}")
-        self.assertEqual(result["title"], late["title"])
-        self.assertFalse(late["cached"])
-        self.assertEqual(len(calls), 1)
         self.assertTrue(cached["cached"])
-        self.assertIn("RICH", cached["title"])
+        self.assertEqual(cached["title"], title)
         self._assert_notify_shape(cached, "t1h", "launch-notify-1")
 
-    def test_notify_copy_upstream_error_returns_template_200(self):
+    def test_notify_copy_does_not_call_grok_and_returns_template_200(self):
         from fastapi.testclient import TestClient
 
         with patch.object(app, "r", None), \
-             patch.object(app, "call_grok", side_effect=ConnectionError("upstream down")), \
+             patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")), \
              patch.object(app, "fetch_launch_details", side_effect=AssertionError("launch fetch")):
             t0 = time.perf_counter()
             result = app.generate_notify_copy(self._payload(event="t24h", probability=55))
@@ -571,7 +563,7 @@ class NotifyCopyTests(unittest.TestCase):
         }
         app._launches_mem["at"] = time.time()
         with patch.object(app, "r", None), \
-             patch.object(app, "call_grok", side_effect=ConnectionError("upstream down")), \
+             patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")), \
              patch.object(app, "fetch_launch_details", side_effect=AssertionError("launch fetch")), \
              patch.object(app, "fetch_launches", side_effect=AssertionError("list fetch")):
             result = app.generate_notify_copy(

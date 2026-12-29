@@ -440,11 +440,10 @@ class NotifyFiveMinuteTests(unittest.TestCase):
         self.assertIn("T-5m", title)
         self.assertIn("5 minutes", body)
         self.assertIn("70%", f"{title} {body}")
-        self.assertIn("t5m", app._event_prompt_instructions("t5m"))
 
     def test_post_with_t5m_is_not_rejected(self):
         with patch.object(app, "r", None), \
-             patch.object(app, "call_grok", side_effect=RuntimeError("no credits")):
+             patch.object(app, "call_grok", side_effect=AssertionError("notify copy called Grok")):
             response = TestClient(app.app).post(
                 "/notify/copy",
                 json={"launch_id": "launch-notify-5m", "event": "t5m", "mission": "Starlink Group 10-20"},
